@@ -9,16 +9,18 @@
   "scripts": {
     "dev": "npm run dev -w apps/web",
     "build": "npm run build -w apps/web && rm -rf dist && cp -r apps/web/dist dist",
-    "typecheck": "tsc -p projects/eloscape --noEmit && tsc -p projects/montra --noEmit",
+    "typecheck": "tsc -p projects/eloscape --noEmit && tsc -p projects/montra --noEmit && tsc -p projects/pantheon --noEmit",
     "test:fork": "NODE_USE_ENV_PROXY=1 tsx test/eloscape.fork.ts",
     "test:ui": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui.fork.ts",
     "test:montra": "NODE_USE_ENV_PROXY=1 tsx test/montra.fork.ts",
-    "test:ui:montra": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui-montra.fork.ts"
+    "test:ui:montra": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui-montra.fork.ts",
+    "test:pantheon": "NODE_USE_ENV_PROXY=1 tsx test/pantheon.fork.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "tsx": "4.19.2",
-    "typescript": "5.6.3"
+    "typescript": "5.6.3",
+    "hardhat": "3.21.2"
   },
   "license": "MIT"
 }
