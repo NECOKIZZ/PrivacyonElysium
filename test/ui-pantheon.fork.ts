@@ -15,7 +15,7 @@ import { createPublicClient, createWalletClient, http, parseAbi, parseEther, toH
 import { privateKeyToAccount } from "viem/accounts";
 import { elysium } from "@cloakely/sdk";
 import { ELYSIUM_MAINNET, ELYSIUM_RPC } from "../projects/eloscape/src/index.js";
-import { ABI, PANTHEON_POOL, USDC, engineOf, marketId as marketOf } from "../projects/pantheon/src/index.js";
+import { ABI, PANTHEON_POOL, USDC, engineOf, marketId as marketOf, px18 } from "../projects/pantheon/src/index.js";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright") as typeof import("playwright");
@@ -89,8 +89,9 @@ relay.listen(RELAY);
 
 // ── this site's market-feed route, as Vercel runs it ────────────────────────
 const { GET: feedFn } = await import("../api/pantheon/markets.js");
-createServer(async (_req, res) => {
-  const r: Response = await feedFn();
+const { GET: candlesFn } = await import("../api/pantheon/candles.js");
+createServer(async (req, res) => {
+  const r: Response = req.url?.startsWith("/candles") ? await candlesFn(new Request(`http://127.0.0.1${req.url}`)) : await feedFn();
   res.statusCode = r.status;
   res.setHeader("content-type", "application/json");
   res.setHeader("access-control-allow-origin", "*");
@@ -112,9 +113,9 @@ const keeperLoop = (async () => {
     for (; next < now; next++) {
       const o = await pub.readContract({ address: engine, abi: ABI.engine, functionName: "orders", args: [next] });
       const feed = await feedFn().then((r: Response) => r.json());
-      const m = (feed.markets as { elysium: { token: Address } }[]).find((x) => x.elysium.token && marketOf(x.elysium.token) === o[2]);
+      const m = (feed.markets as { id: string; markPx: number; elysium?: { token: Address } }[]).find((x) => marketOf(x.elysium ? `elysium:${x.elysium.token}` : x.id) === o[2]);
       if (!m) continue;
-      const [price] = await pub.readContract({ address: oracle, abi: ABI.oracle, functionName: "read", args: [m.elysium.token] });
+      const price = m.elysium ? (await pub.readContract({ address: oracle, abi: ABI.oracle, functionName: "read", args: [m.elysium.token] }))[0] : px18(m.markPx);
       const time = (await pub.getBlock()).timestamp;
       for (const fn of ["executeOpen", "executeClose"] as const) {
         try {
@@ -187,9 +188,30 @@ async function waitPosition(re: RegExp, ms: number) {
 try {
   await page.goto(`http://127.0.0.1:${SITE}/pantheon`);
   check(await page.getByText("Not run by Pantheon.").isVisible(), "the Pantheon page renders, with the notice");
-  await page.locator('select[aria-label="Market"] option').first().waitFor({ state: "attached", timeout: 60_000 });
-  check((await page.locator('select[aria-label="Market"] option').count()) > 0, `markets read through this site's feed route (${await page.locator('select[aria-label="Market"] option').count()})`);
-  const market = (await page.locator('select[aria-label="Market"]').inputValue()) as Address;
+  await page.getByTestId("price").filter({ hasText: "$" }).waitFor({ timeout: 60_000 });
+  await page.getByTestId("market-picker").click();
+  const listed = await page.getByRole("option").count();
+  await page.getByTestId("market-picker").click();
+  check(listed > 300, `markets read through this site's feed route (${listed} listed: Elysium coins, crypto, stocks…)`);
+  await page.getByTestId("chart").locator("canvas").first().waitFor({ timeout: 60_000 });
+  await page.getByText("Loading the chart…").waitFor({ state: "detached", timeout: 60_000 });
+  check(true, "the price chart draws Pantheon's candles");
+  log("Pick BTC from the market list, then back to the coin");
+  const coin = "MONTRA"; // fills cleanly at its oracle price on the fork
+  await page.getByTestId("market-picker").click();
+  await page.getByLabel("Search markets").fill("BTC");
+  await page.getByRole("option", { name: /^BTC/ }).first().click();
+  await page.getByText("Hyperliquid prices, through Pantheon.").waitFor({ timeout: 30_000 });
+  await page.getByText("Loading the chart…").waitFor({ state: "detached", timeout: 60_000 });
+  check(/BTC/.test(await page.getByTestId("market-picker").innerText()) && /\$\d/.test(await page.getByTestId("price").innerText()), `BTC: price ${await page.getByTestId("price").innerText()}, room ${await page.getByTestId("room").innerText()}`);
+  await page.getByRole("button", { name: "5×", exact: true }).waitFor({ timeout: 30_000 });
+  check(true, "BTC offers up to 5× leverage, read from Pantheon's engine");
+  await page.screenshot({ path: `${OUT}/pantheon-0-btc.png`, fullPage: true });
+  await page.getByTestId("market-picker").click();
+  await page.locator(".mkt-menu .tabs").getByRole("button", { name: "Elysium", exact: true }).click();
+  await page.getByLabel("Search markets").fill(coin);
+  await page.getByRole("option", { name: new RegExp(`^${coin}`) }).first().click();
+  const market = coin;
   await page.screenshot({ path: `${OUT}/pantheon-0.png`, fullPage: true });
 
   log("Connect & go private");
@@ -237,7 +259,7 @@ try {
 
   const opens = await pub.getContractEvents({ address: engine, abi: ABI.engine, eventName: "OrderRequested", args: { trader: ALICE }, fromBlock: (await pub.getBlockNumber()) - 500n });
   check(opens.length === 0, "Pantheon has no order from the wallet");
-  check(filled >= 2, `the keeper filled ${filled} orders (open and close) on ${market.slice(0, 10)}…`);
+  check(filled >= 2, `the keeper filled ${filled} orders (open and close) on ${market}`);
   const txs = await Promise.all(relayed.map((h) => pub.getTransaction({ hash: h })));
   check(txs.every((t) => t.from.toLowerCase() === relayer.account.address.toLowerCase()), `all ${txs.length} private transactions went through the relay`);
   check(txs.every((t) => !t.input.toLowerCase().includes(ALICE.slice(2).toLowerCase())), "the wallet's address is in none of their calldata");

@@ -10,7 +10,7 @@
  * engine is read from Pantheon's pool at every open, and each position remembers its engine, so an engine swap needs no
  * change here.
  */
-import { decodeFunctionData, encodeFunctionData, encodePacked, keccak256, parseAbi, parseEther, parseEventLogs, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
+import { decodeFunctionData, encodeFunctionData, encodePacked, keccak256, parseAbi, parseEther, parseEventLogs, toHex, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { CLOAK_GLOAM_BIDS_ABI, type GloamCore } from "@cloakely/sdk";
 import { PRIVACY, exitAfterFor, grossFor, openSeat, returnSeat, seatCall, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status } from "@privacy-for-elysium/eloscape";
 
@@ -29,7 +29,7 @@ export const POSITION_DAYS: SeatDays = 180;
 export const FEE_HYPE = parseEther("0.003");
 
 export const ABI = {
-  pool: parseAbi(["function engine() view returns (address)", "function proposedEngine() view returns (address)", "function engineReadyAt() view returns (uint256)"]),
+  pool: parseAbi(["function totalAssets() view returns (uint256)", "function freeAssets() view returns (uint256)", "function engine() view returns (address)", "function proposedEngine() view returns (address)", "function engineReadyAt() view returns (uint256)"]),
   engine: parseAbi([
     "function requestOpen(bytes32 market, bool isLong, uint256 collateral, uint16 leverage, uint256 price, bool limit, uint128 takeProfit, uint128 stopLoss) payable returns (uint256)",
     "function requestClose(uint256 positionId, uint256 acceptablePrice) payable returns (uint256)",
@@ -45,6 +45,8 @@ export const ABI = {
     "function markets(bytes32) view returns (bool enabled, uint16 maxLeverage, uint16 maintenanceMarginBps, uint16 tradeFeeBps, uint32 borrowRatePerHour, uint16 maxMarketShareBps, uint16 maxSideShareBps)",
     "function pnlOf(uint256 positionId, uint256 price) view returns (int256 pnl, uint256 fees)",
     "function deferred(address) view returns (uint256)",
+    "function longSize(bytes32) view returns (uint256)",
+    "function shortSize(bytes32) view returns (uint256)",
     "function owed(address) view returns (uint256)",
     "function claimDeferred(address trader) returns (uint256)",
     "function claimOwed()",
@@ -68,10 +70,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ── markets and reads ───────────────────────────────────────────────────────────────────────────────────────────
 
-/** Pantheon's id for an Elysium token's market: keccak256("elysium:" ‖ token). Checked against a live position. */
-export function marketId(token: Address): Hex {
-  return keccak256(encodePacked(["string", "address"], ["elysium:", token]));
+/**
+ * Pantheon's on-chain id for a market, from its name in Pantheon's feed: keccak256("elysium:" ‖ token address) for an
+ * Elysium coin (checked against a live position), keccak256(name) for the rest ("BTC", "xyz:NVDA"…), as Pantheon's own
+ * page computes it. Each listed id was checked enabled on the engine.
+ */
+export function marketId(key: string): Hex {
+  const t = tokenOf(key);
+  return t ? keccak256(encodePacked(["string", "address"], ["elysium:", t])) : keccak256(toHex(key));
 }
+
+/** The Elysium token behind a market name, or null for Pantheon's Hyperliquid-priced markets. */
+export function tokenOf(key: string): Address | null {
+  return /^elysium:0x[0-9a-fA-F]{40}$/.test(key) ? (key.slice(8) as Address) : null;
+}
+
+/** The name of an Elysium token's market. */
+export const elysiumKey = (token: Address) => `elysium:${token}`;
 
 /** The engine Pantheon's pool trades through now. */
 export function engineOf(pub: PublicClient): Promise<Address> {
@@ -88,57 +103,125 @@ export interface MarketRules {
   maxSideShareBps: number;
 }
 
-/** A market's rules on an engine, and its price now (18-decimal USD, from Pantheon's oracle). */
-export async function market(pub: PublicClient, engine: Address, token: Address): Promise<{ rules: MarketRules; price: bigint; fee: bigint }> {
+/** A USD price as Pantheon's 18 decimals. */
+export const px18 = (usd: number): bigint => parseEther(usd.toFixed(18).replace(/0+$/, "").replace(/\.$/, ""));
+
+/**
+ * A market's rules on an engine, and its price now (18-decimal USD). An Elysium coin's price is Pantheon's own oracle;
+ * a Hyperliquid-priced market's is the mark price from Pantheon's feed, passed in as `feedPrice`.
+ */
+export async function market(pub: PublicClient, engine: Address, key: string, feedPrice?: number): Promise<{ rules: MarketRules; price: bigint; fee: bigint }> {
   const [r, oracle, fee] = await Promise.all([
-    pub.readContract({ address: engine, abi: ABI.engine, functionName: "markets", args: [marketId(token)] }),
+    pub.readContract({ address: engine, abi: ABI.engine, functionName: "markets", args: [marketId(key)] }),
     pub.readContract({ address: engine, abi: ABI.engine, functionName: "oracle" }),
     pub.readContract({ address: engine, abi: ABI.engine, functionName: "executionFee" }),
   ]);
-  const [price] = await pub.readContract({ address: oracle, abi: ABI.oracle, functionName: "read", args: [token] });
+  const token = tokenOf(key);
+  let price: bigint;
+  if (token) [price] = await pub.readContract({ address: oracle, abi: ABI.oracle, functionName: "read", args: [token] });
+  else if (feedPrice && feedPrice > 0) price = px18(feedPrice);
+  else throw new Error(`No price for ${key}: pass Pantheon's feed price.`);
   const rules: MarketRules = { enabled: r[0], maxLeverage: r[1], maintenanceMarginBps: r[2], tradeFeeBps: r[3], borrowRatePerHour: r[4], maxMarketShareBps: r[5], maxSideShareBps: r[6] };
   return { rules, price, fee };
 }
 
-/** A market as Pantheon's feed lists it: its token, price, and the room left on each side, in USD. */
+/**
+ * Room for a new position on one side of a market, in USD of size: the engine's caps (a share of the pool's money per
+ * market and per side) less what's already open there. Pantheon cancels an order over it.
+ */
+export async function roomOnChain(pub: PublicClient, engine: Address, key: string, isLong: boolean): Promise<{ side: number; market: number; pool: number }> {
+  const id = marketId(key);
+  const [r, assets, long, short] = await Promise.all([
+    pub.readContract({ address: engine, abi: ABI.engine, functionName: "markets", args: [id] }),
+    pub.readContract({ address: PANTHEON_POOL, abi: ABI.pool, functionName: "totalAssets" }),
+    pub.readContract({ address: engine, abi: ABI.engine, functionName: "longSize", args: [id] }),
+    pub.readContract({ address: engine, abi: ABI.engine, functionName: "shortSize", args: [id] }),
+  ]);
+  const usd = (x: bigint) => Number(x) / 1e6;
+  const sideCap = (assets * BigInt(r[6])) / 10_000n, marketCap = (assets * BigInt(r[5])) / 10_000n;
+  const side = Math.max(0, usd(sideCap - (isLong ? long : short)));
+  const mkt = Math.max(0, usd(marketCap - long - short));
+  return { side: Math.min(side, mkt), market: mkt, pool: usd(assets) };
+}
+
+/** A market as Pantheon's feed lists it. */
 export interface FeedMarket {
-  token: Address;
+  /** Pantheon's name for it: "BTC", "xyz:NVDA", "elysium:0x…". */
+  key: string;
+  /** The Elysium token, for Elysium coins. */
+  token?: Address;
   symbol: string;
   name: string;
+  /** "elysium", "crypto", "stock", "index", "commodity" or "fx". */
+  cls: string;
   price: number;
+  prevDayPx: number;
+  dayVolumeUsd: number;
+  openInterestUsd: number;
+  marketCapUsd: number;
+  /** Elysium coins: the depth of their pool on Elysium. */
+  depthUsd: number;
   paused: boolean;
-  sideCapUsd: number;
-  longUsd: number;
-  shortUsd: number;
+  /** Stocks and the like outside market hours. */
+  offHours: boolean;
+  /** Elysium coins only: Pantheon's per-side caps in its feed. */
+  sideCapUsd?: number;
+  longUsd?: number;
+  shortUsd?: number;
   maxLeverage: number;
 }
 
-/** Pantheon's Elysium-token markets, from its public feed (the ~300 Hyperliquid mirrors are left out). */
+/** Every market in Pantheon's public feed: Elysium coins, and the Hyperliquid-priced crypto, stocks, indexes and more. */
 export async function feedMarkets(api: string = PANTHEON_API): Promise<FeedMarket[]> {
   const r = await fetch(`${api.replace(/\/$/, "")}/markets`);
   if (!r.ok) throw new Error(`Pantheon's market feed answered ${r.status}.`);
   const j = (await r.json()) as { markets: Record<string, unknown>[] };
-  return j.markets
-    .filter((m) => m.elysium)
-    .map((m) => {
-      const e = m.elysium as Record<string, unknown>;
-      return {
-        token: e.token as Address,
-        symbol: String(m.symbol),
-        name: String(m.name ?? m.symbol),
-        price: Number(e.livePx ?? m.markPx),
-        paused: Boolean(e.paused),
-        sideCapUsd: Number(e.sideCapUsd ?? 0),
-        longUsd: Number(e.longUsd ?? 0),
-        shortUsd: Number(e.shortUsd ?? 0),
-        maxLeverage: Number(m.maxLeverage ?? 3),
-      };
-    });
+  return j.markets.map((m) => {
+    const e = m.elysium as Record<string, unknown> | undefined;
+    const key = e ? elysiumKey(e.token as Address) : String(m.id);
+    return {
+      key,
+      token: e ? (e.token as Address) : undefined,
+      symbol: String(m.symbol),
+      name: String(m.name ?? m.symbol),
+      cls: String(m.cls ?? (e ? "elysium" : "crypto")),
+      price: Number(e?.livePx ?? m.markPx ?? 0),
+      prevDayPx: Number(m.prevDayPx ?? 0),
+      dayVolumeUsd: Number(m.dayVolumeUsd ?? 0),
+      openInterestUsd: Number(m.openInterestUsd ?? 0),
+      marketCapUsd: Number(e?.marketCapUsd ?? 0),
+      depthUsd: Number(e?.depthUsd ?? 0),
+      paused: Boolean(e?.paused),
+      offHours: Boolean(m.offHours),
+      sideCapUsd: e ? Number(e.sideCapUsd ?? 0) : undefined,
+      longUsd: e ? Number(e.longUsd ?? 0) : undefined,
+      shortUsd: e ? Number(e.shortUsd ?? 0) : undefined,
+      maxLeverage: Number(m.maxLeverage ?? 3),
+    };
+  });
 }
 
-/** Room left for a new position on one side of a market, in USD of size (Pantheon cancels orders over it). */
+/** Room for an Elysium coin from the feed's own caps (Pantheon adds a coin cap of its own on top of the engine's). */
 export function roomUsd(m: FeedMarket, isLong: boolean): number {
-  return Math.max(0, m.sideCapUsd - (isLong ? m.longUsd : m.shortUsd));
+  if (m.sideCapUsd === undefined) return Infinity;
+  return Math.max(0, m.sideCapUsd - ((isLong ? m.longUsd : m.shortUsd) ?? 0));
+}
+
+/** Pantheon's candles for a market (interval "1m", "5m", "15m", "1h", "4h" or "1d"), oldest first. */
+export interface Candle { t: number; o: number; h: number; l: number; c: number }
+export async function candles(key: string, interval: string, api: string = PANTHEON_API): Promise<Candle[]> {
+  const r = await fetch(`${api.replace(/\/$/, "")}/candles?market=${encodeURIComponent(key)}&interval=${interval}`);
+  if (!r.ok) throw new Error(`Pantheon's chart answered ${r.status}.`);
+  return ((await r.json()) as { candles: Candle[] }).candles ?? [];
+}
+
+/**
+ * Where an isolated position closes on its own: when its loss reaches its margin less the maintenance margin.
+ * Approximate (Pantheon's fees and hourly borrowing move it a little closer over time).
+ */
+export function liquidationPrice(entry: number, isLong: boolean, leverage: number, maintenanceMarginBps: number, tradeFeeBps = 0): number {
+  const room = 1 / leverage - maintenanceMarginBps / 10_000 / leverage - tradeFeeBps / 10_000;
+  return isLong ? entry * (1 - room) : entry * (1 + room);
 }
 
 // ── a private position ──────────────────────────────────────────────────────────────────────────────────────────
@@ -147,7 +230,9 @@ export interface PrivatePosition {
   seat: Seat;
   /** The engine the order went to: its close and claims go there, even after Pantheon swaps engines. */
   engine: Address;
-  token: Address;
+  /** Pantheon's name for the market ("BTC", "elysium:0x…"). Older records carry only `token`. */
+  key: string;
+  token?: Address;
   market: Hex;
   isLong: boolean;
   /** USDC margin (6 decimals) the seat put up. */
@@ -158,7 +243,10 @@ export interface PrivatePosition {
 }
 
 export interface OpenInput {
-  token: Address;
+  /** Pantheon's name for the market ("BTC", "elysium:0x…"). */
+  key: string;
+  /** The market's price now, from Pantheon's feed, for Hyperliquid-priced markets. */
+  feedPrice?: number;
   isLong: boolean;
   /** Margin in USDC (6 decimals), as it should reach Pantheon. Gloam's exit fee comes on top. */
   collateral: bigint;
@@ -213,7 +301,7 @@ async function sendUsdc(core: GloamCore, to: Address, net: bigint, exclude: Set<
 export async function openPrivately(core: GloamCore, p: OpenInput, plan: SeatPlan, onStatus: Status = () => {}): Promise<PrivatePosition> {
   const pub = core.config.publicClient as PublicClient;
   const engine = await engineOf(pub);
-  const m = await market(pub, engine, p.token);
+  const m = await market(pub, engine, p.key, p.feedPrice);
   if (!m.rules.enabled) throw new Error("Pantheon isn't taking orders on this market.");
   if (p.leverage < 1 || p.leverage > m.rules.maxLeverage) throw new Error(`Leverage on this market is 1× to ${m.rules.maxLeverage}×.`);
   if (await pub.readContract({ address: engine, abi: ABI.engine, functionName: "paused" })) throw new Error("Pantheon is paused right now.");
@@ -236,13 +324,13 @@ export async function openPrivately(core: GloamCore, p: OpenInput, plan: SeatPla
     data: encodeFunctionData({
       abi: ABI.engine,
       functionName: "requestOpen",
-      args: [marketId(p.token), p.isLong, p.collateral, p.leverage, p.price, p.limit ?? false, p.takeProfit ?? 0n, p.stopLoss ?? 0n],
+      args: [marketId(p.key), p.isLong, p.collateral, p.leverage, p.price, p.limit ?? false, p.takeProfit ?? 0n, p.stopLoss ?? 0n],
     }),
   });
   const rc = await pub.waitForTransactionReceipt({ hash: tx });
   const req = parseEventLogs({ abi: ABI.engine, logs: rc.logs, eventName: "OrderRequested" }).find((l) => l.args.trader.toLowerCase() === seat.account.toLowerCase());
   if (!req) throw new Error("Pantheon didn't record the order.");
-  return { seat, engine, token: p.token, market: marketId(p.token), isLong: p.isLong, collateral: p.collateral, leverage: p.leverage, orderId: req.args.orderId };
+  return { seat, engine, key: p.key, token: tokenOf(p.key) ?? undefined, market: marketId(p.key), isLong: p.isLong, collateral: p.collateral, leverage: p.leverage, orderId: req.args.orderId };
 }
 
 export type PositionState = "pending" | "cancelled" | "open" | "closed";
@@ -265,7 +353,7 @@ export interface PositionView {
 }
 
 /** Where a private position stands, read from its engine's events and state. */
-export async function positionView(pub: PublicClient, pp: PrivatePosition): Promise<PositionView> {
+export async function positionView(pub: PublicClient, pp: PrivatePosition, feedPrice?: number): Promise<PositionView> {
   const seat = pp.seat.account;
   const from = await openedBlock(pub, pp);
   const [opened, cancelled, seatUsdc, seatHype, deferred, owed] = await Promise.all([
@@ -283,10 +371,15 @@ export async function positionView(pub: PublicClient, pp: PrivatePosition): Prom
   pp.positionId = positionId;
   const pos = await pub.readContract({ address: pp.engine, abi: ABI.engine, functionName: "positions", args: [positionId] });
   if (pos[0] === zeroAddress || pos[4] === 0n) return { state: "closed", positionId, ...base };
-  const m = await market(pub, pp.engine, pp.token);
+  const open = { state: "open" as const, positionId, collateral: pos[3], size: pos[4], entryPrice: pos[5], ...base };
+  const m = await market(pub, pp.engine, keyOf(pp), feedPrice).catch(() => null);
+  if (!m) return open; // no price to value it at right now
   const [pnl] = await pub.readContract({ address: pp.engine, abi: ABI.engine, functionName: "pnlOf", args: [positionId, m.price] });
-  return { state: "open", positionId, collateral: pos[3], size: pos[4], entryPrice: pos[5], pnl, price: m.price, ...base };
+  return { ...open, pnl, price: m.price };
 }
+
+/** A position's market name (older records only kept the Elysium token). */
+export const keyOf = (pp: Pick<PrivatePosition, "key" | "token">): string => pp.key ?? elysiumKey(pp.token!);
 
 const openedCache = new Map<string, bigint>();
 /** The block the seat's open landed in or before: events are read from there, not from the chain's start. */
@@ -444,9 +537,9 @@ export async function recoverPantheon(pub: PublicClient, seats: FoundSeat[], api
       const inner = decodeSeatCall(tx.input);
       if (!inner) continue;
       const [mkt, isLong, collateral, leverage] = inner;
-      const token = (await tokenOfMarket(mkt, api)) ?? zeroAddress;
+      const key = (await keyOfMarket(mkt, api)) ?? mkt;
       const opened = await pub.getContractEvents({ address: engine, abi: ABI.engine, eventName: "PositionOpened", args: { trader: s.account }, fromBlock: first.blockNumber! });
-      out.push({ seat: s, engine, token, market: mkt, isLong, collateral, leverage, orderId, positionId: opened[0]?.args.positionId });
+      out.push({ seat: s, engine, key, token: tokenOf(key) ?? undefined, market: mkt, isLong, collateral, leverage, orderId, positionId: opened[0]?.args.positionId });
       break;
     }
   }
@@ -468,10 +561,10 @@ function decodeSeatCall(input: Hex): readonly [Hex, boolean, bigint, number] | n
   }
 }
 
-/** The token behind a market id, from Pantheon's feed (null when the feed doesn't list it). */
-async function tokenOfMarket(id: Hex, api: string): Promise<Address | null> {
+/** The market name behind an on-chain id, from Pantheon's feed (null when the feed doesn't list it). */
+async function keyOfMarket(id: Hex, api: string): Promise<string | null> {
   try {
-    return (await feedMarkets(api)).find((m) => marketId(m.token) === id)?.token ?? null;
+    return (await feedMarkets(api)).find((m) => marketId(m.key) === id)?.key ?? null;
   } catch {
     return null;
   }
