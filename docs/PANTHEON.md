@@ -35,7 +35,13 @@ USDC back into Gloam's vault through a fresh receive address of yours; leftover 
 
 ## Calls (Pantheon's own, read from its live contracts)
 
-- Market id: `keccak256("elysium:" ‖ token address)` for Elysium tokens (checked against the live position).
+- **Markets:** every market in Pantheon's feed, 335 today: 31 Elysium coins priced by Pantheon's own oracle, and
+  179 crypto, 108 stocks, 5 indexes, 9 commodities and 3 FX markets priced from Hyperliquid, at up to 5× (60% of that
+  outside market hours for stocks and the like). Each sampled market is enabled on the engine.
+- Market id: `keccak256("elysium:" ‖ token address)` for Elysium coins (checked against the live position),
+  `keccak256(name)` for the rest ("BTC", "xyz:NVDA"), as Pantheon's page computes it.
+- Room per side: the engine's caps (`maxSideShareBps` and `maxMarketShareBps` of the pool's `totalAssets`) less its
+  `longSize`/`shortSize` for that market, plus Pantheon's own coin caps from its feed for Elysium coins.
 - `requestOpen(bytes32 market, bool isLong, uint256 collateral, uint16 leverage, uint256 price, bool limit,
   uint128 takeProfit, uint128 stopLoss)`, payable with `executionFee()` (0.0005 HYPE today). It pulls USDC from the
   caller, so the seat approves the exact margin first.
@@ -99,7 +105,10 @@ open, a close and a take-profit or stop change. Whatever is left comes back.
    - the payout returns to the private balance;
    - a new device finds the position again;
    - the trader's wallet never appears.
-3. **Page** (`/pantheon`), **done**: Cloak's look; markets and room from Pantheon's feed, relayed by this site
+3. **Page** (`/pantheon`), **done**, matching Pantheon's own trade page: a candlestick chart (Pantheon's candles,
+   relayed by `api/pantheon/candles.js`) with entry and liquidation lines; a searchable market list by class; price,
+   24h, volume or market cap, room per side and the pool's money; market or limit orders, slippage, a leverage
+   slider, take-profit and stop, liquidation price, fees, the most a trade can win, and the market's limits. Also: Cloak's look; markets and room from Pantheon's feed, relayed by this site
    (`api/pantheon/markets.js`, since Pantheon's API sends no CORS headers); shield and withdraw USDC and HYPE; open
    with optional take-profit and stop; close, cancel, and bring the money back; positions found again on any device.
    Browser test on a mainnet fork (`npm run test:ui:pantheon`): 14 checks pass.

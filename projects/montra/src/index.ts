@@ -44,6 +44,8 @@ export const BUILDER_CODE = "cloak";
  * address of the private account). The creator or holder picks from SEAT_DAYS, up to two years.
  */
 export const MINE_DAYS: SeatDays = 365;
+/** What a mine is funded with when the launch itself costs nothing (no first buy): it comes back with the first claim. */
+export const MINE_FLOAT = 1_000_000_000_000_000n; // 0.001 HYPE
 export const HOLDING_DAYS: SeatDays = 180;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -88,13 +90,17 @@ export function montraAddresses(pub: PublicClient, registry: Address = MONTRA_RE
 
 export interface LaunchRow {
   id: bigint;
+  /** What the token pairs with: HYPE (address zero), MONTRA, KNTQ, or a stock or index token. */
   quote: Address;
+  /** The pairing's symbol and decimals, read from its token. */
+  quoteSymbol: string;
+  quoteDecimals: number;
   totalFeePips: number;
   earlyBuyFeeWindow: number;
   moduleSetId: bigint;
 }
 
-/** The factory's menu: rows that launch now and pair with native HYPE (the only quote this product offers). */
+/** The factory's menu: every row that launches now, with every pairing Montra offers. */
 export async function launchRows(pub: PublicClient): Promise<LaunchRow[]> {
   const { factory } = await montraAddresses(pub);
   const n = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "configCount" })) as bigint;
@@ -105,11 +111,25 @@ export async function launchRows(pub: PublicClient): Promise<LaunchRow[]> {
     const got = await pub.multicall({ contracts: ids.map((id) => ({ address: factory, abi: ABI.factory, functionName: "getConfig", args: [id] }) as const), allowFailure: false });
     rows.push(...(got as unknown as Record<string, unknown>[]));
   }
-  return rows
+  const live = rows
     .map((r, i) => ({ id: BigInt(i), quote: r.quote as Address, totalFeePips: Number(r.totalFeePips), earlyBuyFeeWindow: Number(r.earlyBuyFeeWindow), moduleSetId: r.moduleSetId as bigint, enabled: r.enabled as boolean }))
-    .filter((r) => r.enabled && r.quote.toLowerCase() === HYPE)
-    .map(({ enabled: _, ...r }) => r);
+    .filter((r) => r.enabled);
+  const quotes = [...new Set(live.map((r) => r.quote.toLowerCase()))].filter((q) => q !== HYPE) as Address[];
+  const meta = new Map<string, { symbol: string; decimals: number }>([[HYPE, { symbol: "HYPE", decimals: 18 }]]);
+  if (quotes.length) {
+    const got = await pub.multicall({
+      contracts: quotes.flatMap((q) => [{ address: q, abi: ERC20_META, functionName: "symbol" }, { address: q, abi: ERC20_META, functionName: "decimals" }] as const),
+      allowFailure: true,
+    });
+    quotes.forEach((q, i) => meta.set(q, { symbol: String(got[2 * i].result ?? "?"), decimals: Number(got[2 * i + 1].result ?? 18) }));
+  }
+  return live.map(({ enabled: _, ...r }) => ({ ...r, quoteSymbol: meta.get(r.quote.toLowerCase())!.symbol, quoteDecimals: meta.get(r.quote.toLowerCase())!.decimals }));
 }
+const ERC20_META = parseAbi(["function symbol() view returns (string)", "function decimals() view returns (uint8)"]);
+const ERC20_MOVE = parseAbi(["function approve(address spender, uint256 amount) returns (bool)", "function balanceOf(address) view returns (uint256)"]);
+
+/** Montra's supply choices, in whole coins (its launch page: one billion to one quadrillion). */
+export const SUPPLY_CHOICES = [1_000_000_000n, 10_000_000_000n, 100_000_000_000n, 1_000_000_000_000n] as const;
 
 export interface PoolKey {
   currency0: Address;
@@ -126,6 +146,10 @@ export interface TokenInfo {
   key: PoolKey;
   symbol: string;
   name: string;
+  /** What it pairs with (HYPE is address zero). */
+  quote: Address;
+  /** The swap direction that buys the token with its pairing. */
+  buyZeroForOne: boolean;
 }
 
 /** A Montra token's pool, read from the token and its hook. */
@@ -137,14 +161,57 @@ export async function tokenInfo(pub: PublicClient, token: Address): Promise<Toke
     pub.readContract({ address: token, abi: ABI.token, functionName: "name" }) as Promise<string>,
   ]);
   const key = (await pub.readContract({ address: hook, abi: ABI.hook, functionName: "poolKey", args: [poolId] })) as PoolKey;
-  if (key.currency0 !== HYPE) throw new Error("Only HYPE-paired Montra tokens are supported.");
-  return { token, poolId, hook, key, symbol, name };
+  const quote = key.currency0.toLowerCase() === token.toLowerCase() ? key.currency1 : key.currency0;
+  return { token, poolId, hook, key, symbol, name, quote, buyZeroForOne: key.currency0.toLowerCase() === quote.toLowerCase() };
+}
+
+/**
+ * The swaps that buy `info`'s token with HYPE: one for a HYPE-paired token, two for a token paired with a HYPE-paired
+ * Montra token (MONTRA: HYPE → MONTRA → the token, as Montra's own page routes it). Other pairings (KNTQ, stock
+ * tokens) have no HYPE route through Montra's pools, so a seat can't buy them privately yet.
+ */
+export async function hypeRoute(pub: PublicClient, info: TokenInfo): Promise<TokenInfo[]> {
+  if (info.quote.toLowerCase() === HYPE) return [info];
+  const via = await tokenInfo(pub, info.quote).catch(() => null);
+  if (via && via.quote.toLowerCase() === HYPE) return [via, info];
+  const sym = await pub.readContract({ address: info.quote, abi: ERC20_META, functionName: "symbol" }).catch(() => "its pairing");
+  throw new Error(`${info.symbol} is paired with ${sym}, which can't be bought with HYPE through Montra's pools yet.`);
+}
+
+/**
+ * Swap `amountIn` through `hops` from the seat (buy: HYPE in, the last token out; sell: the reverse), each hop
+ * quoted first and refused below `maxSlippageBps`. Token inputs are approved to Montra's router for exactly the amount.
+ * Returns what came out.
+ */
+export async function seatSwap(core: GloamCore, seat: Seat, hops: TokenInfo[], buy: boolean, amountIn: bigint, maxSlippageBps = 1_000, onStatus: Status = () => {}): Promise<bigint> {
+  const pub = core.config.publicClient as PublicClient;
+  const { router } = await montraAddresses(pub);
+  let amt = amountIn;
+  for (const h of buy ? hops : [...hops].reverse()) {
+    const input = buy ? h.quote : h.token;
+    const output = buy ? h.token : h.quote;
+    const zeroForOne = buy ? h.buyZeroForOne : !h.buyZeroForOne;
+    const out = await quote(pub, h, buy, amt);
+    const minOut = (out * BigInt(10_000 - maxSlippageBps)) / 10_000n;
+    const bal = () => (output.toLowerCase() === HYPE ? pub.getBalance({ address: seat.account }) : (pub.readContract({ address: output, abi: ERC20_MOVE, functionName: "balanceOf", args: [seat.account] }) as Promise<bigint>));
+    const before = await bal();
+    if (input.toLowerCase() !== HYPE) await seatCall(core, seat, { target: input, data: encodeFunctionData({ abi: ERC20_MOVE, functionName: "approve", args: [router, amt] }) });
+    onStatus(buy ? `Buying ${h.symbol}` : `Selling ${h.symbol}`);
+    await seatCall(core, seat, {
+      target: router,
+      value: input.toLowerCase() === HYPE ? amt : 0n,
+      data: encodeFunctionData({ abi: ABI.router, functionName: "swapExactIn", args: [{ key: h.key, zeroForOne, amountIn: amt, minAmountOut: minOut, recipient: seat.account, deadline: await deadline(pub) }] }),
+    });
+    amt = (await bal()) - before;
+  }
+  return amt;
 }
 
 /** Tokens out for `hypeIn` (a buy) or HYPE out for `tokenIn` (a sale), as Montra's router quotes them. */
 export async function quote(pub: PublicClient, info: TokenInfo, buy: boolean, amountIn: bigint): Promise<bigint> {
   const { router } = await montraAddresses(pub);
-  const r = await pub.simulateContract({ address: router, abi: ABI.router, functionName: "quoteExactIn", args: [info.key, buy, amountIn] });
+  const zeroForOne = buy ? info.buyZeroForOne : !info.buyZeroForOne;
+  const r = await pub.simulateContract({ address: router, abi: ABI.router, functionName: "quoteExactIn", args: [info.key, zeroForOne, amountIn] });
   return r.result as bigint;
 }
 
@@ -205,20 +272,14 @@ export async function buyMore(core: GloamCore, seat: Seat, token: Address, net: 
   const pub = core.config.publicClient as PublicClient;
   if (seatDaysLeftOf(seat) < 1) throw new Error("This seat is at its end date: buy from a fresh one instead.");
   const info = await tokenInfo(pub, token);
-  const { router } = await montraAddresses(pub);
+  const hops = await hypeRoute(pub, info);
   const parts = opts.pieces?.length ? opts.pieces : [net];
   const before = await pub.getBalance({ address: seat.account });
   const held = (await pub.readContract({ address: token, abi: ABI.token, functionName: "balanceOf", args: [seat.account] })) as bigint;
   await addPieces(core, seat.account, parts, new Set(), onStatus);
   await waitFunded(pub, seat, before + net);
-  const out = await quote(pub, info, true, net);
-  const minOut = (out * BigInt(10_000 - (opts.maxSlippageBps ?? 1_000))) / 10_000n;
   onStatus(`Buying more ${info.symbol} from the same address`);
-  await seatCall(core, seat, {
-    target: router,
-    value: net,
-    data: encodeFunctionData({ abi: ABI.router, functionName: "swapExactIn", args: [{ key: info.key, zeroForOne: true, amountIn: net, minAmountOut: minOut, recipient: seat.account, deadline: await deadline(pub) }] }),
-  });
+  await seatSwap(core, seat, hops, true, net, opts.maxSlippageBps, onStatus);
   const now = (await pub.readContract({ address: token, abi: ABI.token, functionName: "balanceOf", args: [seat.account] })) as bigint;
   return { spent: net, bought: now - held };
 }
@@ -236,8 +297,10 @@ export interface LaunchInput {
   description?: string;
   socials?: { telegram?: string; twitter?: string; discord?: string; website?: string };
   configId: bigint;
-  /** HYPE the mine buys at launch (0 for none). */
+  /** HYPE the mine spends on the first buy (0 for none). For a MONTRA pairing it's swapped to MONTRA first. */
   devBuy: bigint;
+  /** Total supply in whole coins (Montra's default, one billion, when left out). */
+  supply?: bigint;
   /** Where the creator side of the fee goes, in basis points summing to 10,000: the mine (private), the holders, us. */
   split: { creator: number; holders: number; builder?: { to: Address; bps: number } };
   /** Fund the mine in these standard pieces (summing to devBuy + launch fee) to hide the amount. */
@@ -274,7 +337,7 @@ export function feeRoute(mine: Address, s: LaunchInput["split"]): { recipients: 
 }
 
 /** The factory's launch calldata, with our builder code appended. */
-export function launchCalldata(mine: Address, p: LaunchInput, salt: Hex, code: string = BUILDER_CODE): Hex {
+export function launchCalldata(mine: Address, p: LaunchInput, salt: Hex, code: string = BUILDER_CODE, firstBuy: bigint = p.devBuy): Hex {
   const route = feeRoute(mine, p.split);
   const data = encodeFunctionData({
     abi: ABI.factory,
@@ -290,11 +353,11 @@ export function launchCalldata(mine: Address, p: LaunchInput, salt: Hex, code: s
           socials: { telegram: p.socials?.telegram ?? "", twitter: p.socials?.twitter ?? "", discord: p.socials?.discord ?? "", website: p.socials?.website ?? "", extra: "" },
         },
         configId: p.configId,
-        supply: 0n,
+        supply: p.supply ? p.supply * 10n ** 18n : 0n,
         salt,
         feeRecipients: route.recipients,
         feeShares: route.shares,
-        firstBuyAmount: p.devBuy,
+        firstBuyAmount: firstBuy,
         firstBuyMinOut: 0n,
         permit: { deadline: 0n, v: 0, r: `0x${"0".repeat(64)}`, s: `0x${"0".repeat(64)}` },
       },
@@ -312,12 +375,26 @@ export async function launchFromMine(core: GloamCore, p: LaunchInput, plan: Seat
   const { factory } = await montraAddresses(pub);
   const fee = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "launchFee" })) as bigint;
   const value = p.devBuy + fee;
-  if (value === 0n) throw new Error("Fund the mine with at least a small dev buy: the seat needs a note to open from.");
-  if (p.pieces?.length && p.pieces.reduce((a, b) => a + b, 0n) !== value) throw new Error("The pieces must add up to the dev buy plus the launch fee.");
-  const seat = await openFundedSeat(core, value, plan, p.days ?? MINE_DAYS, factory, p.pieces, onStatus);
+  // a launch with no first buy (and Montra's launch fee at zero) still needs a note to open the mine from: a little
+  // HYPE that stays in the mine and comes back with its first claim
+  const fund = value > 0n ? value : MINE_FLOAT;
+  if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
+  const row = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "getConfig", args: [p.configId] })) as { quote: Address };
+  const native = row.quote.toLowerCase() === HYPE;
+  // a first buy in another pairing is paid in that token: the mine buys it with HYPE first (MONTRA has a HYPE pool)
+  const via = !native && p.devBuy > 0n ? await tokenInfo(pub, row.quote).catch(() => null) : null;
+  if (!native && p.devBuy > 0n && (!via || via.quote.toLowerCase() !== HYPE)) throw new Error("A first buy in this pairing needs its token, which can't be bought with HYPE through Montra's pools: launch without one.");
+  if (p.pieces?.length && p.pieces.reduce((a, b) => a + b, 0n) !== fund) throw new Error("The pieces must add up to the dev buy plus the launch fee.");
+  const seat = await openFundedSeat(core, fund, plan, p.days ?? MINE_DAYS, factory, p.pieces, onStatus);
   const salt = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  let firstBuy = p.devBuy;
+  if (via) {
+    onStatus(`Buying ${via.symbol} for the first buy`);
+    firstBuy = await seatSwap(core, seat, [via], true, p.devBuy, 1_000, onStatus);
+    await seatCall(core, seat, { target: row.quote, data: encodeFunctionData({ abi: ERC20_MOVE, functionName: "approve", args: [factory, firstBuy] }) });
+  }
   onStatus("Launching from your mine");
-  const launchTx = await seatCall(core, seat, { target: factory, value, data: launchCalldata(seat.account, p, salt) });
+  const launchTx = await seatCall(core, seat, { target: factory, value: native ? value : fee, data: launchCalldata(seat.account, p, salt, BUILDER_CODE, firstBuy) });
   const rc = await pub.waitForTransactionReceipt({ hash: launchTx });
   let launched: Record<string, unknown> | undefined;
   let splitter: Address | undefined;
@@ -429,16 +506,11 @@ export interface Holding {
 export async function buyPrivately(core: GloamCore, token: Address, net: bigint, plan: SeatPlan, opts: { pieces?: bigint[]; maxSlippageBps?: number; days?: SeatDays } = {}, onStatus: Status = () => {}): Promise<Holding> {
   const pub = core.config.publicClient as PublicClient;
   const info = await tokenInfo(pub, token);
+  const hops = await hypeRoute(pub, info); // checked before any money moves
   const { router } = await montraAddresses(pub);
   const s = await openFundedSeat(core, net, plan, opts.days ?? HOLDING_DAYS, router, opts.pieces, onStatus);
-  const out = await quote(pub, info, true, net);
-  const minOut = (out * BigInt(10_000 - (opts.maxSlippageBps ?? 1_000))) / 10_000n;
   onStatus(`Buying ${info.symbol} from the seat`);
-  await seatCall(core, s, {
-    target: router,
-    value: net,
-    data: encodeFunctionData({ abi: ABI.router, functionName: "swapExactIn", args: [{ key: info.key, zeroForOne: true, amountIn: net, minAmountOut: minOut, recipient: s.account, deadline: await deadline(pub) }] }),
-  });
+  await seatSwap(core, s, hops, true, net, opts.maxSlippageBps, onStatus);
   return { seat: s, token, symbol: info.symbol, name: info.name, spent: net };
 }
 
@@ -457,10 +529,18 @@ const REWARD_CLAIM_GAS = 120_000n;
 export async function claimHoldingRewards(core: GloamCore, h: Holding, viaReceive: () => Promise<ReceiveRoute>, onStatus: Status = () => {}): Promise<{ paid: bigint; gas: bigint }> {
   const pub = core.config.publicClient as PublicClient;
   const { earned } = await holdingView(pub, h);
-  const w = await worthPaying(pub, earned, REWARD_CLAIM_GAS);
+  // rewards are paid in the token's pairing: a MONTRA-paired holding's are valued (and then sold) through MONTRA's pool
+  const info = await tokenInfo(pub, h.token);
+  const hops = await hypeRoute(pub, info);
+  const inHype = hops.length === 2 && earned > 0n ? await quote(pub, hops[0], false, earned) : earned;
+  const w = await worthPaying(pub, inHype, hops.length === 2 ? REWARD_CLAIM_GAS + 400_000n : REWARD_CLAIM_GAS);
   if (!w.worth) throw new Error("Not worth claiming yet: the rewards don't cover their own gas.");
   onStatus(`Claiming ${h.symbol} holder rewards`);
   const tx = await seatCall(core, h.seat, { target: h.token, data: encodeFunctionData({ abi: ABI.token, functionName: "claimRewards", args: [h.seat.account] }) });
+  if (hops.length === 2) {
+    const mid = (await pub.readContract({ address: info.quote, abi: ERC20_MOVE, functionName: "balanceOf", args: [h.seat.account] })) as bigint;
+    if (mid > 0n) await seatSwap(core, h.seat, [hops[0]], false, mid, 1_000, onStatus);
+  }
   return settlePayout(core, h.seat, [tx], viaReceive, onStatus);
 }
 
@@ -471,24 +551,20 @@ export async function claimHoldingRewards(core: GloamCore, h: Holding, viaReceiv
 export async function sellPrivately(core: GloamCore, h: Holding, viaReceive: () => Promise<ReceiveRoute>, opts: { maxSlippageBps?: number } = {}, onStatus: Status = () => {}): Promise<{ hypeOut: bigint; txs: Hex[] }> {
   const pub = core.config.publicClient as PublicClient;
   const info = await tokenInfo(pub, h.token);
-  const { router } = await montraAddresses(pub);
+  const hops = await hypeRoute(pub, info);
   const { balance, earned } = await holdingView(pub, h);
   if (earned > 0n) {
     onStatus("Claiming its rewards first");
     await seatCall(core, h.seat, { target: h.token, data: encodeFunctionData({ abi: ABI.token, functionName: "claimRewards", args: [h.seat.account] }) });
   }
-  let hypeOut = 0n;
-  if (balance > 0n) {
-    const out = await quote(pub, info, false, balance);
-    const minOut = (out * BigInt(10_000 - (opts.maxSlippageBps ?? 1_000))) / 10_000n;
-    onStatus(`Selling ${info.symbol}`);
-    await seatCall(core, h.seat, { target: h.token, data: encodeFunctionData({ abi: ABI.token, functionName: "approve", args: [router, balance] }) });
-    await seatCall(core, h.seat, {
-      target: router,
-      data: encodeFunctionData({ abi: ABI.router, functionName: "swapExactIn", args: [{ key: info.key, zeroForOne: false, amountIn: balance, minAmountOut: minOut, recipient: h.seat.account, deadline: await deadline(pub) }] }),
-    });
-    hypeOut = out;
+  const before = await pub.getBalance({ address: h.seat.account });
+  if (balance > 0n) await seatSwap(core, h.seat, [info], false, balance, opts.maxSlippageBps, onStatus);
+  // a MONTRA-paired holding ends up with MONTRA (the sale, and rewards paid in MONTRA): sell all of it for HYPE
+  if (hops.length === 2) {
+    const mid = (await pub.readContract({ address: info.quote, abi: ERC20_MOVE, functionName: "balanceOf", args: [h.seat.account] })) as bigint;
+    if (mid > 0n) await seatSwap(core, h.seat, [hops[0]], false, mid, opts.maxSlippageBps, onStatus);
   }
+  const hypeOut = (await pub.getBalance({ address: h.seat.account })) - before;
   onStatus("Returning the HYPE to your private balance");
   const txs = await returnSeat(core, h.seat, onStatus, viaReceive);
   return { hypeOut, txs };
@@ -536,13 +612,17 @@ export async function recoverMontra(pub: PublicClient, seats: FoundSeat[]): Prom
         method: "eth_getLogs",
         params: [{ topics: [TRANSFER_TOPIC, null, `0x${"0".repeat(24)}${a.slice(2)}`], fromBlock: `0x${s.openedBlock.toString(16)}`, toBlock: `0x${(s.openedBlock + window).toString(16)}` }],
       } as never) as { address: Address }[];
+      // the Montra tokens it received; a MONTRA-paired buy receives MONTRA first, then the token itself
+      const got: TokenInfo[] = [];
       for (const l of logs) {
+        if (got.some((g) => g.token.toLowerCase() === l.address.toLowerCase())) continue;
         try {
-          const info = await tokenInfo(pub, l.address);
-          holdings.push({ seat: s, token: info.token, symbol: info.symbol, name: info.name, spent: s.arrived });
-          break;
+          got.push(await tokenInfo(pub, l.address));
         } catch {}
+        if (got.length >= 3) break;
       }
+      const held = got.find((g) => got.some((x) => x.token.toLowerCase() === g.quote.toLowerCase())) ?? got[0];
+      if (held) holdings.push({ seat: s, token: held.token, symbol: held.symbol, name: held.name, spent: s.arrived });
     }
   }
   return { mines, holdings };
@@ -648,4 +728,52 @@ export const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 export async function launchTime(pub: PublicClient, launchTx: Hex): Promise<number> {
   const rc = await pub.getTransactionReceipt({ hash: launchTx });
   return Number((await pub.getBlock({ blockNumber: rc.blockNumber })).timestamp);
+}
+
+// ── Montra's public API: its token list and charts (montramarkets.xyz's own data; it allows any site) ─────────────
+
+export const MONTRA_API = "https://api.montramarkets.xyz";
+
+export interface ListedToken {
+  address: Address;
+  name: string;
+  symbol: string;
+  imageUrl?: string;
+  /** What it pairs with. Only HYPE-paired tokens can be held privately. */
+  quote: { address: Address; symbol: string };
+  priceUsd: number;
+  marketCapUsd: number;
+  volume24hUsd: number;
+  change24hPct: number | null;
+  holders: number;
+  launchedAt: number;
+}
+
+/** Montra's tokens, as its Explore page lists them: sorted by "trending", "new", "mcap" or "volume", or searched. */
+export async function montraTokens(p: { sort?: "trending" | "new" | "mcap" | "volume"; search?: string; limit?: number } = {}, api = MONTRA_API): Promise<ListedToken[]> {
+  const q = new URLSearchParams({ limit: String(p.limit ?? 30), ...(p.search ? { search: p.search } : { sort: p.sort ?? "trending" }) });
+  const r = await fetch(`${api}/api/tokens?${q}`);
+  if (!r.ok) throw new Error(`Montra's token list answered ${r.status}.`);
+  const j = (await r.json()) as { tokens: Record<string, unknown>[] };
+  return j.tokens.map((t) => ({
+    address: t.address as Address,
+    name: String(t.name),
+    symbol: String(t.symbol),
+    imageUrl: (t.imageUrl as string | undefined) || undefined,
+    quote: { address: (t.quote as { address: Address }).address, symbol: (t.quote as { symbol: string }).symbol },
+    priceUsd: Number(t.priceUsd ?? 0),
+    marketCapUsd: Number(t.marketCapUsd ?? 0),
+    volume24hUsd: Number(t.volume24hUsd ?? 0),
+    change24hPct: t.change24hPct === null || t.change24hPct === undefined ? null : Number(t.change24hPct),
+    holders: Number(t.holders ?? 0),
+    launchedAt: Number(t.launchedAt ?? 0),
+  }));
+}
+
+/** A Montra token's candles (prices in its pairing, e.g. HYPE), oldest first; interval 1m, 5m, 15m, 1h, 4h or 1d. */
+export async function montraCandles(token: Address, interval: string, api = MONTRA_API): Promise<{ t: number; o: number; h: number; l: number; c: number }[]> {
+  const r = await fetch(`${api}/api/tokens/${token}/candles?interval=${interval}`);
+  if (!r.ok) throw new Error(`Montra's chart answered ${r.status}.`);
+  const j = (await r.json()) as { candles: { t: number; open: string; high: string; low: string; close: string }[] };
+  return j.candles.map((k) => ({ t: Math.floor(k.t / 1000), o: Number(k.open), h: Number(k.high), l: Number(k.low), c: Number(k.close) }));
 }

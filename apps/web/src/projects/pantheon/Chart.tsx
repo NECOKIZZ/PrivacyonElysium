@@ -30,8 +30,8 @@ function token(name: string): string {
 const fmt = (x: number) => (x >= 1000 ? x.toLocaleString(undefined, { maximumFractionDigits: 2 }) : x >= 1 ? x.toFixed(4) : x.toPrecision(4));
 const precisionOf = (x: number) => (x >= 1000 ? 2 : x >= 1 ? 4 : Math.min(10, Math.max(4, 3 - Math.floor(Math.log10(x)) + 1)));
 
-/** Pantheon's own candles for a market (its Elysium pool's prices for coins, Hyperliquid's for the rest). */
-export function Chart({ market, feed, lines, source }: { market: string; feed: string; lines: Line[]; source: string }) {
+/** A candlestick chart: Pantheon's own candles for a market by default, or any source through `load`. */
+export function Chart({ market, feed, lines, source, load: source_ }: { market: string; feed?: string; lines: Line[]; source: string; load?: (interval: Interval) => Promise<Candle[]> }) {
   const host = useRef<HTMLDivElement>(null);
   const chart = useRef<IChartApi | null>(null);
   const series = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -79,7 +79,7 @@ export function Chart({ market, feed, lines, source }: { market: string; feed: s
     setData(null);
     setFailed(false);
     const load = () =>
-      candles(market, interval, feed)
+      (source_ ? source_(interval) : candles(market, interval, feed))
         .then((k) => live && (setData(k), setFailed(false)))
         .catch(() => live && setFailed(true));
     load();
