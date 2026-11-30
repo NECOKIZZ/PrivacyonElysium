@@ -429,7 +429,7 @@ export const PANTHEON_SEAT_LABELS: Address[] = [PANTHEON_POOL];
  * Turn seats found on chain (recoverSeats with PANTHEON_SEAT_LABELS) back into positions: each seat's first order on
  * any engine Pantheon has run.
  */
-export async function recoverPantheon(pub: PublicClient, seats: FoundSeat[]): Promise<PrivatePosition[]> {
+export async function recoverPantheon(pub: PublicClient, seats: FoundSeat[], api: string = PANTHEON_API): Promise<PrivatePosition[]> {
   const engines = [...new Set([...KNOWN_ENGINES, await engineOf(pub)].map((a) => a.toLowerCase()))] as Address[];
   const out: PrivatePosition[] = [];
   for (const s of seats) {
@@ -444,7 +444,7 @@ export async function recoverPantheon(pub: PublicClient, seats: FoundSeat[]): Pr
       const inner = decodeSeatCall(tx.input);
       if (!inner) continue;
       const [mkt, isLong, collateral, leverage] = inner;
-      const token = (await tokenOfMarket(mkt)) ?? zeroAddress;
+      const token = (await tokenOfMarket(mkt, api)) ?? zeroAddress;
       const opened = await pub.getContractEvents({ address: engine, abi: ABI.engine, eventName: "PositionOpened", args: { trader: s.account }, fromBlock: first.blockNumber! });
       out.push({ seat: s, engine, token, market: mkt, isLong, collateral, leverage, orderId, positionId: opened[0]?.args.positionId });
       break;
@@ -469,9 +469,9 @@ function decodeSeatCall(input: Hex): readonly [Hex, boolean, bigint, number] | n
 }
 
 /** The token behind a market id, from Pantheon's feed (null when the feed doesn't list it). */
-async function tokenOfMarket(id: Hex): Promise<Address | null> {
+async function tokenOfMarket(id: Hex, api: string): Promise<Address | null> {
   try {
-    return (await feedMarkets()).find((m) => marketId(m.token) === id)?.token ?? null;
+    return (await feedMarkets(api)).find((m) => marketId(m.token) === id)?.token ?? null;
   } catch {
     return null;
   }

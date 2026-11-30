@@ -99,7 +99,10 @@ open, a close and a take-profit or stop change. Whatever is left comes back.
    - the payout returns to the private balance;
    - a new device finds the position again;
    - the trader's wallet never appears.
-3. **Page** (`#/pantheon`): Cloak's look, laid out as a perps page, with markets and room from Pantheon's own API.
+3. **Page** (`/pantheon`), **done**: Cloak's look; markets and room from Pantheon's feed, relayed by this site
+   (`api/pantheon/markets.js`, since Pantheon's API sends no CORS headers); shield and withdraw USDC and HYPE; open
+   with optional take-profit and stop; close, cancel, and bring the money back; positions found again on any device.
+   Browser test on a mainnet fork (`npm run test:ui:pantheon`): 14 checks pass.
 4. **First live test** with small amounts: one $10 position, open, then close. It checks two things the fork can't:
    that Pantheon's real keeper fills a seat, and that Cloak's relay sends seat calls aimed at Pantheon.
 5. **Phase 2:** split margins into standard sizes.
