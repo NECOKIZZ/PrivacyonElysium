@@ -375,11 +375,6 @@ code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
 .trig { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: center; margin-top: 10px; }
 .limits .kv { padding: 6px 0; border-bottom: 1px solid var(--line); }
 
-/* Montra pairing cards */
-.pair-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 6px; }
-.pair { display: flex; flex-direction: column; gap: 3px; text-align: left; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 12px; background: transparent; color: var(--text); cursor: pointer; font: inherit; }
-.pair small { color: var(--mute); font-size: 12px; line-height: 1.35; }
-.pair.on { border-color: var(--text); background: var(--card-2); }
 
 /* Montra token browser */
 .tok-list { max-height: 300px; overflow: auto; margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 4px; }

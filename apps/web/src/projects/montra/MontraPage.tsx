@@ -38,20 +38,6 @@ function SeatLife({ seat, what }: { seat: Seat; what: string }) {
 }
 const HYPE_ADDR = "0x0000000000000000000000000000000000000000";
 const SUPPLY_LABEL: Record<string, string> = { "1000000000": "1B", "10000000000": "10B", "100000000000": "100B", "1000000000000": "1T" };
-/** One line per pairing, as Montra's launch page describes them. */
-const PAIR_NOTE: Record<string, string> = {
-  HYPE: "Buyers pay in HYPE directly, with no swap.",
-  MONTRA: "Montra's own token. Fees and holder rewards are paid in MONTRA.",
-  KNTQ: "Kinetiq. Fees and holder rewards are paid in KNTQ.",
-  wSPYx: "Moves with the S&P 500 ETF.",
-  wQQQx: "Moves with the Nasdaq-100 ETF.",
-  wNVDAx: "Moves with NVIDIA's share price.",
-  EQTSLA: "Moves with Tesla's share price.",
-  EQSPCX: "Moves with SpaceX's share price.",
-  EQANT: "Moves with Anthropic's price on Hyperliquid.",
-  "xyz:NVDA3L": "About 3× NVIDIA's daily moves.",
-  "xyz:ANT3L": "About 3× Anthropic's daily moves.",
-};
 const msg = (e: unknown) => (e instanceof Error ? e.message.split("\n")[0] : String(e));
 
 type Book = { mines: Mine[]; holdings: (Holding & { done?: boolean })[]; unfinished?: Seat[] };
@@ -135,7 +121,6 @@ export function MontraPage() {
   const [twitter, setTwitter] = useState("");
   const [telegram, setTelegram] = useState("");
   const [discord, setDiscord] = useState("");
-  const [quoteAddr, setQuoteAddr] = useState<string>(HYPE_ADDR);
   const [feePct, setFeePct] = useState(1);
   const [snipe, setSnipe] = useState(0);
   const [supply, setSupply] = useState<bigint>(SUPPLY_CHOICES[0]);
@@ -157,8 +142,8 @@ export function MontraPage() {
     setListed(null);
     const t = setTimeout(
       () =>
-        montraTokens({ sort: tokSort, search: tokSearch.trim() || undefined, limit: 30 })
-          .then((x) => live && setListed(x))
+        montraTokens({ sort: tokSort, search: tokSearch.trim() || undefined, limit: 50 })
+          .then((x) => live && setListed(x.filter((t) => t.quote.symbol === "HYPE")))
           .catch(() => live && setListed([])),
       tokSearch ? 300 : 0,
     );
@@ -261,24 +246,18 @@ export function MontraPage() {
   const save = (f: (b: Book) => Book) => store && store.save(f(store.load()));
 
   // ── launch ─────────────────────────────────────────────────────────────────
-  // the pairing, fee and anti-snipe the creator picked, as one of Montra's launch rows
-  // Montra's own order: its token, Kinetiq's, HYPE, then the stock and index tokens
-  const FIRST = ["MONTRA", "KNTQ", "HYPE"];
-  const rank = (sym: string) => (FIRST.includes(sym) ? FIRST.indexOf(sym) : FIRST.length);
-  const pairings = [...new Map(rows.map((r) => [r.quote.toLowerCase(), r])).values()].sort((a, b) => rank(a.quoteSymbol) - rank(b.quoteSymbol));
-  const pairRows = rows.filter((r) => r.quote.toLowerCase() === quoteAddr.toLowerCase());
+  // HYPE pairings only: a first buy in another pairing is paid in that token, which a mine can't get privately
+  // (Montra's own page buys it with HYPE through its off-chain route service), and its holders couldn't buy privately
+  const pairRows = rows.filter((r) => r.quote.toLowerCase() === HYPE_ADDR);
   const feeChoices = [...new Set(pairRows.map((r) => r.totalFeePips / 10_000))].sort((a, b) => a - b);
   const snipeChoices = [...new Set(pairRows.filter((r) => r.totalFeePips / 10_000 === feePct).map((r) => r.earlyBuyFeeWindow))].sort((a, b) => a - b);
   const row = pairRows.find((r) => r.totalFeePips / 10_000 === feePct && r.earlyBuyFeeWindow === snipe) ?? pairRows.find((r) => r.totalFeePips / 10_000 === feePct) ?? pairRows[0];
-  const pairing = row?.quoteSymbol ?? "HYPE";
-  // a first buy is paid in the pairing's token; only HYPE reaches a mine privately (Montra's own page buys the other
-  // pairings' tokens with HYPE through its off-chain route service, which a mine can't use)
-  const firstBuyOk = pairing === "HYPE";
+
   const builderBps = BUILDER_FEE_TO && isAddress(BUILDER_FEE_TO) ? Math.min(2_000, Math.max(0, BUILDER_FEE_BPS)) : 0;
   const creatorBps = 10_000 - builderBps - holdersPct * 100;
   let devWei = 0n;
   try {
-    devWei = firstBuyOk ? parseEther(devBuy || "0") : 0n;
+    devWei = parseEther(devBuy || "0");
   } catch {}
   const pieces = inPieces ? splitSizes(devWei) : { pieces: devWei > 0n ? [devWei] : [], left: 0n };
   const devNet = devWei - pieces.left;
@@ -536,23 +515,12 @@ export function MontraPage() {
               <input className="input" value={telegram} onChange={(e) => setTelegram(e.target.value)} placeholder="Telegram" />
               <input className="input" value={discord} onChange={(e) => setDiscord(e.target.value)} placeholder="Discord" />
             </div>
-            <div className="field">
+            <div className="stepper">
               <span>Paired with</span>
-              <div className="pair-grid" role="radiogroup" aria-label="Paired with">
-                {pairings.map((r) => (
-                  <button
-                    key={r.quote}
-                    className={`pair ${r.quote.toLowerCase() === quoteAddr.toLowerCase() ? "on" : ""}`}
-                    role="radio"
-                    aria-checked={r.quote.toLowerCase() === quoteAddr.toLowerCase()}
-                    onClick={() => (setQuoteAddr(r.quote.toLowerCase()), setSnipe(0))}
-                  >
-                    <b>{r.quoteSymbol.replace(/^xyz:/, "")}</b>
-                    <small>{PAIR_NOTE[r.quoteSymbol] ?? "Fees and holder rewards are paid in it."}</small>
-                  </button>
-                ))}
-              </div>
-              <span className="muted small">What people buy it with. Fees and holder rewards are paid in this token.</span>
+              <span className="token-sel">
+                <img src="/tokens/hype.svg" alt="" width={22} height={22} />
+                HYPE
+              </span>
             </div>
             <div className="stepper">
               <span>Fee per trade</span>
@@ -591,14 +559,13 @@ export function MontraPage() {
                 <span>{ready && bal !== null ? `Private ${fmt(bal)} HYPE` : ""}</span>
               </div>
               <div className="amt">
-                <input value={firstBuyOk ? devBuy : "0"} disabled={!firstBuyOk} onChange={(e) => setDevBuy(e.target.value)} inputMode="decimal" placeholder="0" aria-label="Dev buy" />
+                <input value={devBuy} onChange={(e) => setDevBuy(e.target.value)} inputMode="decimal" placeholder="0" aria-label="Dev buy" />
                 <span className="token-sel">
                   <img src="/tokens/hype.svg" alt="" width={26} height={26} />
                   HYPE
                 </span>
               </div>
             </div>
-            {!firstBuyOk && <p className="muted small" style={{ marginTop: 0 }}>No first buy with a {pairing.replace(/^xyz:/, "")} pairing in private mode: it's paid in {pairing.replace(/^xyz:/, "")}, which your mine can't get privately (Montra's own page buys it with HYPE through its off-chain route service). The launch itself is free; your mine is opened with {formatEther(MINE_FLOAT)} HYPE, which comes back with its first claim.</p>}
             <div className="stepper">
               <span>Creator fees to holders</span>
               <span className="chips">
@@ -633,7 +600,7 @@ export function MontraPage() {
               <div className="kv"><span>Your mine gets</span><span>{(creatorBps / 100).toFixed(0)}% of the creator fees, privately</span></div>
               <div className="kv"><span>Holders get</span><span>{holdersPct}%</span></div>
               {builderBps > 0 && <div className="kv"><span>This site's fee</span><span>{builderBps / 100}% of the creator fees</span></div>}
-              <div className="kv"><span>Paired with</span><span>{pairing.replace(/^xyz:/, "")} · {feePct}% per trade{(row?.earlyBuyFeeWindow ?? 0) > 0 ? " · anti-snipe" : ""}</span></div>
+              <div className="kv"><span>Paired with</span><span>HYPE · {feePct}% per trade{(row?.earlyBuyFeeWindow ?? 0) > 0 ? " · anti-snipe" : ""}</span></div>
               <div className="kv"><span>Supply</span><span>{SUPPLY_LABEL[String(supply)]} coins</span></div>
               <div className="kv"><span>Dev buy</span><span>{devNet > 0n ? `${fmt(devNet)} HYPE` : "—"}</span></div>
               <div className="kv total"><span>From your private balance</span><span>{launchCost > 0n ? `${fmt(launchCost, 6)} HYPE` : "—"}</span></div>
@@ -705,19 +672,17 @@ export function MontraPage() {
                 <p className="muted small">No token matches.</p>
               ) : (
                 listed.map((t) => {
-                  const ok = t.quote.symbol === "HYPE";
                   return (
                     <button
                       key={t.address}
                       className={`tok-row ${t.address.toLowerCase() === holdToken.toLowerCase() ? "on" : ""}`}
-                      disabled={!ok}
-                      title={ok ? `Hold ${t.symbol} privately` : `Paired with ${t.quote.symbol}: only HYPE-paired tokens can be held privately for now`}
+                      title={`Hold ${t.symbol} privately`}
                       onClick={() => setHoldToken(t.address)}
                     >
                       {t.imageUrl ? <img src={t.imageUrl} alt="" width={28} height={28} loading="lazy" /> : <span className="tok-ph">{t.symbol.slice(0, 1)}</span>}
                       <span className="tok-name">
                         <b>{t.symbol}</b>
-                        <small>{ok ? t.name : `${t.quote.symbol} pair · not private yet`}</small>
+                        <small>{t.name}</small>
                       </span>
                       <span className="num">{t.marketCapUsd ? `$${num(t.marketCapUsd)}` : "—"}<small>mcap</small></span>
                       <span className={`num ${t.change24hPct === null ? "" : t.change24hPct >= 0 ? "up" : "down"}`}>
