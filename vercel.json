@@ -64,6 +64,14 @@
     {
       "source": "/pantheon/",
       "destination": "/index.html"
+    },
+    {
+      "source": "/activity",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/activity/",
+      "destination": "/index.html"
     }
   ]
 }
