@@ -5,7 +5,7 @@ import { RELAY_URL, publicClient, visible } from "../wallet";
 
 const TX = "https://elysium.kinetiq.xyz/explorer/tx/";
 const ADDR = "https://elysium.kinetiq.xyz/explorer/address/";
-const CACHE = "pfe.activity.v2";
+const CACHE = "pfe.activity.v3";
 /** Below this much of an asset in Gloam's vault, a private amount is easy to match to a deposit. */
 const THIN = { hype: 100, usdc: 1_000 };
 
@@ -117,6 +117,15 @@ export function ActivityPage() {
         <div className="panel"><span className="shimmer" style={{ width: 240, height: 22 }} /></div>
       ) : (
         <>
+          <div className="act-total" data-testid="private-total">
+            <div className="muted small">Traded privately, all apps</div>
+            <div className="act-big">{s.hypeUsd ? usd(s.totals.privateUsd) : "—"}</div>
+            <div className="muted small">
+              {n(s.totals.actions, 0)} private actions · Eloscape {usd(s.totals.eloscapeUsd)} · Montra {usd(s.totals.montraUsd)} · Pantheon {usd(s.totals.pantheonUsd)}
+              {s.hypeUsd ? ` · HYPE at $${n(s.hypeUsd, 2)}` : ""}
+            </div>
+          </div>
+
           <div className="act-grid act-top">
             <Stat k="Private seats used" v={n(s.seats.total, 0)} sub={`Eloscape ${s.seats.eloscape} · Montra ${s.seats.montra} · Pantheon ${s.seats.pantheon}`} testid="seats" />
             <Stat k="Payouts from the private vault" v={n(s.vault.payouts, 0)} sub={`${s.vault.payouts24h} in the last 24h`} />

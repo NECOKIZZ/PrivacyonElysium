@@ -403,3 +403,5 @@ code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
 .act-row small { color: var(--mute); font-size: 12px; }
 .act-row .num { text-align: right; font-family: var(--font-num); }
 @media (max-width: 520px) { .act-grid.two { grid-template-columns: 1fr; } .act-row { grid-template-columns: 26px minmax(0, 1fr) auto; } .act-row > :last-child { display: none; } }
+.act-total { border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--card); padding: 18px 20px; margin: 12px 0; }
+.act-big { font: 650 clamp(30px, 5vw, 44px) var(--font-num); font-variant-numeric: tabular-nums; margin: 2px 0 4px; }

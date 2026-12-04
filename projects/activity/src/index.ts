@@ -48,11 +48,15 @@ export interface FeedItem {
 
 export interface Snapshot {
   at: number;
+  /** HYPE's price in USD (Montra's config, which reads Hyperliquid), and every private amount in USD with it. */
+  hypeUsd: number | null;
+  totals: { privateUsd: number; eloscapeUsd: number; montraUsd: number; pantheonUsd: number; actions: number };
   block: bigint;
   /** Seats that acted on a platform (a seat funded but never used isn't counted). */
   seats: { total: number; eloscape: number; montra: number; pantheon: number };
   eloscape: { private: { plays: number; hype: number; plays24h: number; hype24h: number }; all24h: { plays: number; hype: number } };
   montra: {
+    /** hypeTraded: HYPE spent and received in private trades, first buys at launch included. */
     private: { launches: number; buys: number; sells: number; hypeTraded: number };
     all: { volume24hUsd: number; launched24h: number; swaps24h: number; volumeUsd: number } | null;
   };
@@ -135,7 +139,7 @@ export async function snapshot(pub: PublicClient, opts: { relayUrl?: string; mon
   const head = await pub.getBlockNumber();
   const name = (x: string) => stringToHex(x, { size: 32 });
   // everything that doesn't depend on the seats, at once
-  const [day, found, factory, router, engine, montraAll] = await Promise.all([
+  const [day, found, factory, router, engine, montraAll, hypeUsd] = await Promise.all([
     blockAgo(pub, head, 86_400),
     vaultPayouts(pub, head),
     pub.readContract({ address: MONTRA_REGISTRY, abi: REGISTRY, functionName: "get", args: [name("factory")] }),
@@ -144,6 +148,10 @@ export async function snapshot(pub: PublicClient, opts: { relayUrl?: string; mon
     fetch(`${opts.montraApi ?? MONTRA_API}/api/stats`)
       .then((r) => r.json() as Promise<Record<string, number>>)
       .then((j) => ({ volume24hUsd: Number(j.volume24hUsd ?? 0), launched24h: Number(j.launched24h ?? 0), swaps24h: Number(j.swaps24h ?? 0), volumeUsd: Number(j.volumeUsd ?? 0) }))
+      .catch(() => null),
+    fetch(`${opts.montraApi ?? MONTRA_API}/api/config`)
+      .then((r) => r.json() as Promise<{ quotes?: { symbol: string; usd?: number }[] }>)
+      .then((j) => Number(j.quotes?.find((q) => q.symbol === "HYPE")?.usd ?? 0) || null)
       .catch(() => null),
   ]);
   const { recipients, payouts } = found;
@@ -217,9 +225,22 @@ export async function snapshot(pub: PublicClient, opts: { relayUrl?: string; mon
   const stamps = new Map(await Promise.all(blocks.map(async (b) => [b, await pub.getBlock({ blockNumber: b }).then((x) => Number(x.timestamp)).catch(() => undefined)] as const)));
   feed.forEach((f) => (f.time = stamps.get(f.block)));
 
+  const px = hypeUsd ?? 0;
+  const eloscapeUsd = eloPrivate.reduce((x, l) => x + eloAmount(l), 0) * px;
+  const montraUsd = (swaps.reduce((x, l) => x + swapHype(l), 0) + launches.reduce((x, l) => x + eth(word(l.data, 7)), 0)) * px;
+  const pantheonUsd = pOpened.reduce((x, l) => x + sizeUsd(l), 0);
+  const totals = {
+    privateUsd: eloscapeUsd + montraUsd + pantheonUsd,
+    eloscapeUsd,
+    montraUsd,
+    pantheonUsd,
+    actions: eloPrivate.length + launches.length + swaps.length + pOpened.length,
+  };
   const isDay = (l: Log) => BigInt(l.blockNumber) >= day;
   return {
     at: Date.now(),
+    hypeUsd,
+    totals,
     block: head,
     seats: { total: seatSet.size, eloscape: elo.size, montra: mon.size, pantheon: pan.size },
     eloscape: {
@@ -236,7 +257,7 @@ export async function snapshot(pub: PublicClient, opts: { relayUrl?: string; mon
         launches: launches.length,
         buys: swaps.filter((l) => word(l.data, 0) === 1n).length,
         sells: swaps.filter((l) => word(l.data, 0) !== 1n).length,
-        hypeTraded: swaps.reduce((a, l) => a + swapHype(l), 0),
+        hypeTraded: swaps.reduce((a, l) => a + swapHype(l), 0) + launches.reduce((a, l) => a + eth(word(l.data, 7)), 0),
       },
       all: montraAll,
     },
