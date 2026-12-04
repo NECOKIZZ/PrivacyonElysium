@@ -4,7 +4,13 @@ import { CloakMark, Footer, REPO, SDK_DOCS, TopBar, go } from "./chrome";
 export function Hub() {
   return (
     <div className="wrap">
-      <TopBar />
+      <TopBar
+        right={
+          <a className="btn" href="/activity" onClick={(e) => go(e, "/activity")}>
+            Activity
+          </a>
+        }
+      />
       <section className="hero">
         <h1>Privacy on Elysium</h1>
         <p className="lede">

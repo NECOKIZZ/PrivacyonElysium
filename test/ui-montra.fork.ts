@@ -159,8 +159,8 @@ check((await launchRows(pub)).length > 0, "Montra's menu reads on the fork");
 try {
   await page.goto(`http://127.0.0.1:${SITE}/montra`);
   check(await page.getByText("Not run by Montra.").isVisible(), "the Montra page renders, with the notice");
-  await page.locator("select option").first().waitFor({ state: "attached", timeout: 60_000 });
-  check((await page.locator("select option").count()) > 0, "fee tiers read live from Montra's factory");
+  await page.getByRole("button", { name: "10%", exact: true }).waitFor({ timeout: 60_000 });
+  check((await page.getByRole("button", { name: "30m", exact: true }).count()) === 1, "HYPE pairing, fee levels and anti-snipe windows read live from Montra's factory");
 
   log("Connect & go private");
   await page.getByRole("button", { name: "Connect", exact: true }).first().click();

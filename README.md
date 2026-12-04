@@ -14,6 +14,8 @@ contracts that are already live on Elysium mainnet. **This repo deploys no contr
 | Project | What's private | Page | Integration |
 |---|---|---|---|
 | [Eloscape](https://eloscape.com) | Who mines, which block (until 6 s before close), how much | `apps/web/src/projects/eloscape` | `projects/eloscape` |
+| [Montra](https://montramarkets.xyz) | Who launches a token, who holds one | `apps/web/src/projects/montra` | `projects/montra` |
+| [Pantheon](https://pantheonperps.com) | Who trades each perps position; that positions belong together ([docs/PANTHEON.md](docs/PANTHEON.md)) | `apps/web/src/projects/pantheon` | `projects/pantheon` |
 
 Adding a project: an integration in `projects/<id>/` (no UI, testable on a fork), a page in
 `apps/web/src/projects/<id>/`, a card in `apps/web/src/projects.ts`, and its logo in `apps/web/public/projects/<id>/`.

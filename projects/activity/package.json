@@ -1,0 +1,13 @@
+{
+  "name": "@privacy-for-elysium/activity",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": {
+    "@privacy-for-elysium/eloscape": "0.1.0",
+    "viem": "2.21.54"
+  },
+  "license": "MIT"
+}

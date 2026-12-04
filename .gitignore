@@ -9,3 +9,5 @@ dist-ui-test
 test/shots
 dist-ui-montra
 test/scratch/
+dist-ui-pantheon
+cache/

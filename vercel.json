@@ -56,6 +56,22 @@
     {
       "source": "/montra/",
       "destination": "/index.html"
+    },
+    {
+      "source": "/pantheon",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/pantheon/",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/activity",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/activity/",
+      "destination": "/index.html"
     }
   ]
 }

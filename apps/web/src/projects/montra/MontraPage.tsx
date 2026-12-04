@@ -3,9 +3,10 @@ import { formatEther, isAddress, keccak256, parseEther, type Address, type Walle
 import { fromJson, toJson } from "@cloakely/sdk";
 import { SEAT_DAYS, grossFor, recoverSeats, returnSeat, seatDaysLeft, splitSizes, type Seat, type SeatDays } from "@privacy-for-elysium/eloscape";
 import {
-  BUILDER_CODE, buyMore, buyPrivately, launchTime, claimHoldingRewards, claimMineFees, holdingView, launchFromMine, launchRows, mineOwed, montraSeatLabels, payoutCost, recoverMontra, sellPrivately, tokenCard,
+  BUILDER_CODE, MINE_FLOAT, SUPPLY_CHOICES, montraCandles, montraTokens, type ListedToken, buyMore, buyPrivately, launchTime, claimHoldingRewards, claimMineFees, holdingView, launchFromMine, launchRows, mineOwed, montraSeatLabels, payoutCost, recoverMontra, sellPrivately, tokenCard,
   type Holding, type LaunchRow, type Mine, type TokenMarket, type TokenProfile,
 } from "@privacy-for-elysium/montra";
+import { Chart } from "../pantheon/Chart";
 import { Addr, Icon, ImagePicker, TokenRow, TokenSheet, num, uploadImage, uploadMetadata, useHypeUsd, type PickedImage } from "./tokenui";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
 import { connectWallet, publicClient, visible } from "../../wallet";
@@ -35,6 +36,8 @@ function SeatLife({ seat, what }: { seat: Seat; what: string }) {
     </span>
   );
 }
+const HYPE_ADDR = "0x0000000000000000000000000000000000000000";
+const SUPPLY_LABEL: Record<string, string> = { "1000000000": "1B", "10000000000": "10B", "100000000000": "100B", "1000000000000": "1T" };
 const msg = (e: unknown) => (e instanceof Error ? e.message.split("\n")[0] : String(e));
 
 type Book = { mines: Mine[]; holdings: (Holding & { done?: boolean })[]; unfinished?: Seat[] };
@@ -117,7 +120,10 @@ export function MontraPage() {
   const [website, setWebsite] = useState("");
   const [twitter, setTwitter] = useState("");
   const [telegram, setTelegram] = useState("");
-  const [rowId, setRowId] = useState<string>("");
+  const [discord, setDiscord] = useState("");
+  const [feePct, setFeePct] = useState(1);
+  const [snipe, setSnipe] = useState(0);
+  const [supply, setSupply] = useState<bigint>(SUPPLY_CHOICES[0]);
   const [devBuy, setDevBuy] = useState("0.1");
   const [holdersPct, setHoldersPct] = useState(0);
   const [inPieces, setInPieces] = useState(true);
@@ -127,6 +133,26 @@ export function MontraPage() {
   const [holdToken, setHoldToken] = useState("");
   const [holdAmt, setHoldAmt] = useState("0.1");
   const [holdPieces, setHoldPieces] = useState(true);
+  // Montra's token list (its own API), to pick what to hold
+  const [tokSort, setTokSort] = useState<"trending" | "new" | "mcap" | "volume">("trending");
+  const [tokSearch, setTokSearch] = useState("");
+  const [listed, setListed] = useState<ListedToken[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    setListed(null);
+    const t = setTimeout(
+      () =>
+        montraTokens({ sort: tokSort, search: tokSearch.trim() || undefined, limit: 50 })
+          .then((x) => live && setListed(x.filter((t) => t.quote.symbol === "HYPE")))
+          .catch(() => live && setListed([])),
+      tokSearch ? 300 : 0,
+    );
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [tokSort, tokSearch]);
+  const picked = listed?.find((x) => x.address.toLowerCase() === holdToken.toLowerCase());
 
   const store = useMemo(() => (p ? montraBook(p.address) : null), [p]);
   useEffect(() => {
@@ -134,7 +160,7 @@ export function MontraPage() {
     let live = true;
     const load = (tries: number) =>
       launchRows(publicClient)
-        .then((r) => live && (setRows(r), setRowId((x) => x || (r[0] ? r[0].id.toString() : ""))))
+        .then((r) => live && setRows(r))
         .catch((e) => (console.warn("Montra rows:", e), live && tries < 20 && setTimeout(() => load(tries + 1), 5000)));
     load(0);
     return () => {
@@ -220,7 +246,13 @@ export function MontraPage() {
   const save = (f: (b: Book) => Book) => store && store.save(f(store.load()));
 
   // ── launch ─────────────────────────────────────────────────────────────────
-  const row = rows.find((r) => r.id.toString() === rowId);
+  // HYPE pairings only: a first buy in another pairing is paid in that token, which a mine can't get privately
+  // (Montra's own page buys it with HYPE through its off-chain route service), and its holders couldn't buy privately
+  const pairRows = rows.filter((r) => r.quote.toLowerCase() === HYPE_ADDR);
+  const feeChoices = [...new Set(pairRows.map((r) => r.totalFeePips / 10_000))].sort((a, b) => a - b);
+  const snipeChoices = [...new Set(pairRows.filter((r) => r.totalFeePips / 10_000 === feePct).map((r) => r.earlyBuyFeeWindow))].sort((a, b) => a - b);
+  const row = pairRows.find((r) => r.totalFeePips / 10_000 === feePct && r.earlyBuyFeeWindow === snipe) ?? pairRows.find((r) => r.totalFeePips / 10_000 === feePct) ?? pairRows[0];
+
   const builderBps = BUILDER_FEE_TO && isAddress(BUILDER_FEE_TO) ? Math.min(2_000, Math.max(0, BUILDER_FEE_BPS)) : 0;
   const creatorBps = 10_000 - builderBps - holdersPct * 100;
   let devWei = 0n;
@@ -229,9 +261,9 @@ export function MontraPage() {
   } catch {}
   const pieces = inPieces ? splitSizes(devWei) : { pieces: devWei > 0n ? [devWei] : [], left: 0n };
   const devNet = devWei - pieces.left;
-  const launchCost = pieces.pieces.reduce((a, x) => a + grossFor(x), 0n);
+  const launchCost = devNet > 0n ? pieces.pieces.reduce((a, x) => a + grossFor(x), 0n) : grossFor(MINE_FLOAT);
   const imageOk = image.kind === "none" || image.kind === "file" || image.kind === "link";
-  const canLaunch = !!p && !busy && imageOk && name.trim().length > 0 && /^[A-Za-z0-9]{1,12}$/.test(symbol) && !!row && devNet > 0n && creatorBps >= 0 && (bal ?? 0n) >= launchCost;
+  const canLaunch = !!p && !busy && imageOk && name.trim().length > 0 && /^[A-Za-z0-9]{1,16}$/.test(symbol) && !!row && creatorBps >= 0 && (bal ?? 0n) >= launchCost;
   const launch = () =>
     run("Launching privately", async () => {
       setJustLaunched(null);
@@ -242,7 +274,7 @@ export function MontraPage() {
         logoUri = await uploadImage(image.file);
       } else if (image.kind === "link") logoUri = image.uri;
       setStatus("Storing the token's details");
-      const socials = { website: website.trim(), twitter: twitter.trim(), telegram: telegram.trim() };
+      const socials = { website: website.trim(), twitter: twitter.trim(), telegram: telegram.trim(), discord: discord.trim() };
       const metadataURI = await uploadMetadata({
         name: name.trim(),
         symbol: symbol.trim().toUpperCase(),
@@ -258,9 +290,10 @@ export function MontraPage() {
           metadataURI,
           logo: logoUri,
           description: description.trim(),
-          socials: { website: website.trim(), twitter: twitter.trim(), telegram: telegram.trim() },
+          socials: { website: website.trim(), twitter: twitter.trim(), telegram: telegram.trim(), discord: discord.trim() },
           configId: row!.id,
           devBuy: devNet,
+          supply,
           split: { creator: creatorBps, holders: holdersPct * 100, builder: builderBps ? { to: BUILDER_FEE_TO!, bps: builderBps } : undefined },
           pieces: pieces.pieces.length > 1 ? pieces.pieces : undefined,
           days: mineDays,
@@ -280,6 +313,7 @@ export function MontraPage() {
       setWebsite("");
       setTwitter("");
       setTelegram("");
+      setDiscord("");
       setTimeout(() => document.getElementById("launched")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
     });
 
@@ -464,11 +498,11 @@ export function MontraPage() {
             </div>
             <label className="field">
               <span>Name</span>
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="My Token" maxLength={40} />
+              <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="My Token" maxLength={48} />
             </label>
             <label className="field">
               <span>Ticker</span>
-              <input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} placeholder="TICKER" maxLength={12} />
+              <input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} placeholder="TICKER" maxLength={16} />
             </label>
             <label className="field">
               <span>Description</span>
@@ -479,17 +513,46 @@ export function MontraPage() {
               <input className="input" value={website} onChange={(e) => setWebsite(e.target.value)} placeholder="Website" />
               <input className="input" value={twitter} onChange={(e) => setTwitter(e.target.value)} placeholder="X" />
               <input className="input" value={telegram} onChange={(e) => setTelegram(e.target.value)} placeholder="Telegram" />
+              <input className="input" value={discord} onChange={(e) => setDiscord(e.target.value)} placeholder="Discord" />
             </div>
-            <label className="field">
-              <span>Fee tier</span>
-              <select className="input" value={rowId} onChange={(e) => setRowId(e.target.value)}>
-                {rows.map((r) => (
-                  <option key={r.id.toString()} value={r.id.toString()}>
-                    {r.totalFeePips / 10_000}% per trade{r.earlyBuyFeeWindow ? ` · anti-snipe ${r.earlyBuyFeeWindow}s` : ""}
-                  </option>
+            <div className="stepper">
+              <span>Paired with</span>
+              <span className="token-sel">
+                <img src="/tokens/hype.svg" alt="" width={22} height={22} />
+                HYPE
+              </span>
+            </div>
+            <div className="stepper">
+              <span>Fee per trade</span>
+              <span className="chips">
+                {feeChoices.map((v) => (
+                  <button key={v} className={feePct === v ? "on" : ""} onClick={() => setFeePct(v)}>
+                    {v}%
+                  </button>
                 ))}
-              </select>
-            </label>
+              </span>
+            </div>
+            <div className="stepper">
+              <span>Anti-snipe</span>
+              <span className="chips" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+                {snipeChoices.map((v) => (
+                  <button key={v} className={(row?.earlyBuyFeeWindow ?? 0) === v ? "on" : ""} onClick={() => setSnipe(v)} style={{ padding: "0 10px" }}>
+                    {v === 0 ? "Off" : v < 60 ? `${v}s` : `${v / 60}m`}
+                  </button>
+                ))}
+              </span>
+            </div>
+            {(row?.earlyBuyFeeWindow ?? 0) > 0 && <p className="muted small" style={{ marginTop: 0 }}>Buys pay a high fee for the first {row!.earlyBuyFeeWindow < 60 ? `${row!.earlyBuyFeeWindow} seconds` : `${row!.earlyBuyFeeWindow / 60} minutes`}, falling to your fee per trade; sales never pay it, and neither does your first buy. The extra goes to holders.</p>}
+            <div className="stepper">
+              <span>Supply</span>
+              <span className="chips">
+                {SUPPLY_CHOICES.map((v) => (
+                  <button key={String(v)} className={supply === v ? "on" : ""} onClick={() => setSupply(v)} style={{ padding: "0 10px" }}>
+                    {SUPPLY_LABEL[String(v)]}
+                  </button>
+                ))}
+              </span>
+            </div>
             <div className="swap-box">
               <div className="k">
                 <span>Dev buy</span>
@@ -537,6 +600,8 @@ export function MontraPage() {
               <div className="kv"><span>Your mine gets</span><span>{(creatorBps / 100).toFixed(0)}% of the creator fees, privately</span></div>
               <div className="kv"><span>Holders get</span><span>{holdersPct}%</span></div>
               {builderBps > 0 && <div className="kv"><span>This site's fee</span><span>{builderBps / 100}% of the creator fees</span></div>}
+              <div className="kv"><span>Paired with</span><span>HYPE · {feePct}% per trade{(row?.earlyBuyFeeWindow ?? 0) > 0 ? " · anti-snipe" : ""}</span></div>
+              <div className="kv"><span>Supply</span><span>{SUPPLY_LABEL[String(supply)]} coins</span></div>
               <div className="kv"><span>Dev buy</span><span>{devNet > 0n ? `${fmt(devNet)} HYPE` : "—"}</span></div>
               <div className="kv total"><span>From your private balance</span><span>{launchCost > 0n ? `${fmt(launchCost, 6)} HYPE` : "—"}</span></div>
             </div>
@@ -590,10 +655,59 @@ export function MontraPage() {
           <div className="panel play">
             <h2 style={{ margin: 0 }}>Hold privately</h2>
             <p className="muted small">Buy any Montra token from a fresh address. It earns the token's holder rewards like any holder; you claim them into your private balance.</p>
+            <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: "wrap" }}>
+              <span className="seg" role="tablist" aria-label="Sort tokens">
+                {(["trending", "new", "mcap", "volume"] as const).map((k) => (
+                  <button key={k} className={tokSort === k && !tokSearch ? "on" : ""} onClick={() => (setTokSort(k), setTokSearch(""))}>
+                    {{ trending: "Trending", new: "New", mcap: "Top", volume: "Volume" }[k]}
+                  </button>
+                ))}
+              </span>
+              <input className="input" style={{ marginTop: 0, flex: "1 1 160px" }} value={tokSearch} onChange={(e) => setTokSearch(e.target.value)} placeholder="Search Montra tokens" aria-label="Search Montra tokens" />
+            </div>
+            <div className="tok-list" data-testid="montra-tokens">
+              {listed === null ? (
+                <p className="muted small">Loading Montra's tokens…</p>
+              ) : listed.length === 0 ? (
+                <p className="muted small">No token matches.</p>
+              ) : (
+                listed.map((t) => {
+                  return (
+                    <button
+                      key={t.address}
+                      className={`tok-row ${t.address.toLowerCase() === holdToken.toLowerCase() ? "on" : ""}`}
+                      title={`Hold ${t.symbol} privately`}
+                      onClick={() => setHoldToken(t.address)}
+                    >
+                      {t.imageUrl ? <img src={t.imageUrl} alt="" width={28} height={28} loading="lazy" /> : <span className="tok-ph">{t.symbol.slice(0, 1)}</span>}
+                      <span className="tok-name">
+                        <b>{t.symbol}</b>
+                        <small>{t.name}</small>
+                      </span>
+                      <span className="num">{t.marketCapUsd ? `$${num(t.marketCapUsd)}` : "—"}<small>mcap</small></span>
+                      <span className={`num ${t.change24hPct === null ? "" : t.change24hPct >= 0 ? "up" : "down"}`}>
+                        {t.change24hPct === null ? "—" : `${t.change24hPct >= 0 ? "+" : ""}${t.change24hPct.toFixed(1)}%`}
+                        <small>24h</small>
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
             <label className="field">
               <span>Token address</span>
-              <input className="input" value={holdToken} onChange={(e) => setHoldToken(e.target.value.trim())} placeholder="0x…" />
+              <input className="input" value={holdToken} onChange={(e) => setHoldToken(e.target.value.trim())} placeholder="0x… or pick one above" />
             </label>
+            {isAddress(holdToken) && (
+              <div style={{ marginTop: 10 }}>
+                <Chart
+                  market={holdToken}
+                  lines={[]}
+                  source={`${picked ? picked.symbol : "Its"} price in ${picked?.quote.symbol ?? "HYPE"}, from Montra.`}
+                  load={(i) => montraCandles(holdToken as Address, i)}
+                />
+              </div>
+            )}
             <div className="swap-box">
               <div className="k"><span>Spend</span><span /></div>
               <div className="amt">

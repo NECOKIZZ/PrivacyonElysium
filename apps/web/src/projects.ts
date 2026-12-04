@@ -37,4 +37,14 @@ export const PROJECTS: ProjectCard[] = [
     status: "live",
     site: "https://montramarkets.xyz",
   },
+  {
+    id: "pantheon",
+    name: "Pantheon",
+    logo: "/projects/pantheon/logo.svg",
+    logoBg: "#0c0a1f",
+    tagline: "Trade perps, privately.",
+    blurb: "Open Pantheon perps from a fresh address for every position, paid from your private balance. Your wallet never trades.",
+    status: "live",
+    site: "https://pantheonperps.com",
+  },
 ];
