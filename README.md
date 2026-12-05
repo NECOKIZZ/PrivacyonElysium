@@ -17,6 +17,8 @@ contracts that are already live on Elysium mainnet. **This repo deploys no contr
 | [Montra](https://montramarkets.xyz) | Who launches a token, who holds one | `apps/web/src/projects/montra` | `projects/montra` |
 | [Pantheon](https://pantheonperps.com) | Who trades each perps position; that positions belong together ([docs/PANTHEON.md](docs/PANTHEON.md)) | `apps/web/src/projects/pantheon` | `projects/pantheon` |
 
+What's next, including the Cloak Wallet (private identities for any dApp): [docs/ROADMAP.md](docs/ROADMAP.md).
+
 Adding a project: an integration in `projects/<id>/` (no UI, testable on a fork), a page in
 `apps/web/src/projects/<id>/`, a card in `apps/web/src/projects.ts`, and its logo in `apps/web/public/projects/<id>/`.
 
