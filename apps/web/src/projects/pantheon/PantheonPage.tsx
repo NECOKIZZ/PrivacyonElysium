@@ -560,7 +560,14 @@ export function PantheonPage() {
                     </div>
                     {!e.done && (
                       <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-                        {v?.state === "pending" && <button className="btn" disabled={busy} onClick={() => cancel(e)}>Cancel</button>}
+                        {v?.state === "pending" && (() => {
+                          const wait = v.cancellableAt ? Math.max(0, Math.ceil(v.cancellableAt - Date.now() / 1000)) : 0;
+                          return wait > 0 ? (
+                            <span className="muted small" title="Pantheon lets you cancel an order once it has waited 30 seconds unfilled">Cancel possible in {wait}s</span>
+                          ) : (
+                            <button className="btn" disabled={busy} onClick={() => cancel(e)}>Cancel</button>
+                          );
+                        })()}
                         {v?.state === "open" && <button className="btn" disabled={busy} onClick={() => close(e)}>Close</button>}
                         {back && <button className="btn primary" disabled={busy} onClick={() => settle(e)}>Bring it back</button>}
                       </div>

@@ -338,6 +338,9 @@ export type PositionState = "pending" | "cancelled" | "open" | "closed";
 export interface PositionView {
   state: PositionState;
   cancelReason?: string;
+  /** Pending only: when the order was placed (seconds), and when Pantheon lets it be cancelled. */
+  createdAt?: number;
+  cancellableAt?: number;
   positionId?: bigint;
   size?: bigint;
   entryPrice?: bigint;
@@ -366,7 +369,12 @@ export async function positionView(pub: PublicClient, pp: PrivatePosition, feedP
   ]);
   const base = { seatUsdc, seatHype, deferred, owed };
   const o = opened.at(-1);
-  if (!o) return cancelled.length ? { state: "cancelled", cancelReason: cancelled[0].args.reason, ...base } : { state: "pending", ...base };
+  if (!o) {
+    if (cancelled.length) return { state: "cancelled", cancelReason: cancelled[0].args.reason, ...base };
+    const ord = await pub.readContract({ address: pp.engine, abi: ABI.engine, functionName: "orders", args: [pp.orderId] }).catch(() => null);
+    const createdAt = ord ? Number(ord[8]) : undefined;
+    return { state: "pending", createdAt, cancellableAt: createdAt ? createdAt + CANCEL_AFTER : undefined, ...base };
+  }
   const positionId = o.args.positionId!;
   pp.positionId = positionId;
   const pos = await pub.readContract({ address: pp.engine, abi: ABI.engine, functionName: "positions", args: [positionId] });
@@ -419,9 +427,22 @@ export async function setTrigger(core: GloamCore, pp: PrivatePosition, price: bi
 
 /** Cancel the open order while Pantheon hasn't filled it yet; the margin comes back to the seat. */
 export async function cancelPrivately(core: GloamCore, pp: PrivatePosition, onStatus: Status = () => {}): Promise<Hex> {
+  const pub = core.config.publicClient as PublicClient;
+  const data = encodeFunctionData({ abi: ABI.engine, functionName: "cancelOrder", args: [pp.orderId] });
+  // Pantheon refuses a cancel before the order has waited CANCEL_AFTER seconds (TooEarly): say so plainly
+  try {
+    await pub.call({ account: pp.seat.account, to: pp.engine, data });
+  } catch (e) {
+    if (/0x085de625|TooEarly/.test(String((e as { details?: string })?.details ?? "") + String(e))) {
+      throw new Error(`Pantheon lets you cancel an order once it has waited ${CANCEL_AFTER} seconds unfilled. Try again in a moment.`);
+    }
+  }
   onStatus("Cancelling the order");
-  return seatCall(core, pp.seat, { target: pp.engine, data: encodeFunctionData({ abi: ABI.engine, functionName: "cancelOrder", args: [pp.orderId] }) });
+  return seatCall(core, pp.seat, { target: pp.engine, data });
 }
+
+/** Pantheon's rule: a market order not filled after this many seconds may be cancelled (its rules page). */
+export const CANCEL_AFTER = 30;
 
 /**
  * After the position has closed (or its order was cancelled): collect what Pantheon still owes the seat, then bring

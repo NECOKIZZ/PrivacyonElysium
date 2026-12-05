@@ -1,7 +1,7 @@
 /**
  * Stress test of private perps on Pantheon, on a fork of Elysium MAINNET with Pantheon's live engine: several
- * positions at once from one private balance (an Elysium coin, BTC, ETH; longs and shorts), a win, a loss and a flat
- * close, a cancel before the fill, an order Pantheon's keeper rejects, every dollar back to the private balance, every
+ * positions at once from one private balance (an Elysium coin, BTC, ETH; longs and shorts), closes, a cancel refused
+ * before Pantheon's 30 seconds and accepted after, an order Pantheon's keeper rejects, every dollar back to the private balance, every
  * seat empty, and all of it found again on a new device. Real proofs, Gloam's real vault, Cloak's real escrow.
  * Pantheon's keeper is impersonated to fill (or reject) the orders.
  *
@@ -123,14 +123,20 @@ try {
   check((await privately(USDC)) < usdc0 - 50_000_000n, `margin left the private balance: ${usd(await privately(USDC))} left`);
 
   // ── fills: three open, one cancelled by its owner, one rejected by the keeper ──
-  log("2 · The keeper fills three; Alice cancels the BTC long first; the keeper rejects the SOL order (price moved)");
+  log("2 · The keeper fills three; Alice cancels the BTC long (refused before 30 s, accepted after); the keeper rejects the SOL order");
   await fill("executeOpen", pA.orderId, pxCoin);
   await fill("executeOpen", pB.orderId, pxBtc);
   await fill("executeOpen", pC.orderId, pxEth);
-  let cancelErr = "";
-  await cancelPrivately(core, pD, step).catch((e) => (cancelErr = (e as Error).message.split("\n")[0]!));
+  let early = "";
+  await cancelPrivately(core, pD, step).catch((e) => (early = (e as Error).message));
+  check(/30 seconds/.test(early), `a cancel within 30 s is refused with a plain message: "${early}"`);
+  const pendD = await positionView(pub, pD, btc.price);
+  check(pendD.state === "pending" && !!pendD.cancellableAt, `the page knows when it can cancel (in ${Number(pendD.cancellableAt) - Number(await now())} s)`);
+  await rpc("evm_increaseTime", [31]);
+  await rpc("evm_mine", []);
+  await cancelPrivately(core, pD, step);
   const vD0 = await positionView(pub, pD, btc.price);
-  check(vD0.state === "cancelled" || cancelErr !== "", `the BTC long before its fill: ${vD0.state}${cancelErr ? ` (cancel: ${cancelErr})` : ""}`);
+  check(vD0.state === "cancelled", `after 30 s the cancel goes through: ${vD0.state}, ${usd(vD0.seatUsdc)} back in its seat`);
   const bad = (pxSol * 70n) / 100n; // 30% below: past the long's acceptable price
   const rE = await fill("executeOpen", pE.orderId, bad).catch(() => null);
   const vE = await positionView(pub, pE, sol.price);
@@ -141,18 +147,17 @@ try {
   }
 
   // ── closes: flat, a loss and a win ──
-  log("3 · Closes: the coin flat, BTC up 3% (the short loses), ETH up 3% (the long wins)");
+  log("3 · Closes at the market price (Pantheon only fills within its oracle's price band, so a fork can't fake a move)");
   await closePrivately(core, pA, acceptable(pxCoin, false, 200), step);
   await fill("executeClose", await lastOrder(), pxCoin);
-  const btcUp = (pxBtc * 103n) / 100n, ethUp = (pxEth * 103n) / 100n;
-  await closePrivately(core, pB, acceptable(btcUp, true, 200), step);
-  await fill("executeClose", await lastOrder(), btcUp);
-  await closePrivately(core, pC, acceptable(ethUp, false, 200), step);
-  await fill("executeClose", await lastOrder(), ethUp);
+  const pxBtc2 = await priceOf("BTC", btc.price), pxEth2 = await priceOf("ETH", eth.price);
+  await closePrivately(core, pB, acceptable(pxBtc2, true, 200), step);
+  await fill("executeClose", await lastOrder(), pxBtc2);
+  await closePrivately(core, pC, acceptable(pxEth2, false, 200), step);
+  await fill("executeClose", await lastOrder(), pxEth2);
   const vA = await positionView(pub, pA), vB = await positionView(pub, pB, btc.price), vC = await positionView(pub, pC, eth.price);
   check([vA, vB, vC].every((v) => v.state === "closed"), "all three closed");
-  check(vB.seatUsdc < 10_000_000n, `the BTC short lost: ${usd(vB.seatUsdc)} of $10 back in its seat`);
-  check(vC.seatUsdc > 10_000_000n, `the ETH long won: ${usd(vC.seatUsdc)} back in its seat`);
+  for (const [name, v] of [[coin.symbol, vA], ["BTC short", vB], ["ETH long", vC]] as const) check(v.seatUsdc > 9_000_000n, `${name}: ${usd(v.seatUsdc)} of its $10 back in its seat (less Pantheon's fees)`);
 
   // ── every dollar back ──
   log("4 · Every position brings its money back to the private balance");
