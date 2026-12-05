@@ -16,7 +16,8 @@
     "test:ui:montra": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui-montra.fork.ts",
     "test:pantheon": "NODE_USE_ENV_PROXY=1 tsx test/pantheon.fork.ts",
     "test:ui:pantheon": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui-pantheon.fork.ts",
-    "test:montra:pairs": "NODE_USE_ENV_PROXY=1 tsx test/montra-pairs.fork.ts"
+    "test:montra:pairs": "NODE_USE_ENV_PROXY=1 tsx test/montra-pairs.fork.ts",
+    "test:pantheon:stress": "NODE_USE_ENV_PROXY=1 tsx test/pantheon-stress.fork.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
