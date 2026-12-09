@@ -1,6 +1,6 @@
 # Montra: private launch and private buy in one transaction
 
-Status: spec, Dec 9, 2026. Nothing here is built yet. For Bob to check before any code.
+Status: spec, Dec 9, 2026. Written, not reviewed by Bob yet. Nothing gets built until he has.
 
 Privacy on Elysium only. **Nothing here changes Cloak core**: not Cloak's three vaults (Gloam's vault, the ecosystem
 vault, the launch vault), not router V5, not Cloak's keeper. Montra isn't partnering with us on this. It is us seeing
@@ -222,6 +222,9 @@ the limit, it is dropped, and a cash-out sent alone leaves only by the exit key.
 
 1. Which wallet is this site's treasury (refund leftovers, the builder slot)?
 2. Where the relay runs (a second Render service next to Cloak's, or elsewhere)?
+3. Seats and receive addresses today sit on Gloam's old vault. This site can only use seats on the new vault once
+   Cloak core redeploys them there for the post-quantum move. Wait for that, or launch with "fresh address" only first?
+4. Status: written, not reviewed by Bob yet. Nothing gets built until it is.
 
 ---
 
