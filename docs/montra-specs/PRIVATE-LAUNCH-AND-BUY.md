@@ -2,6 +2,10 @@
 
 Status: spec, Dec 9, 2026. Nothing here is built yet. For Bob to check before any code.
 
+Privacy on Elysium only. **Nothing here changes Cloak core**: not Cloak's three vaults (Gloam's vault, the ecosystem
+vault, the launch vault), not router V5, not Cloak's keeper. Montra isn't partnering with us on this. It is us seeing
+what can be done with Montra, on our own side.
+
 ## Why
 
 Today every private Montra action on this site goes through a **seat**: the private balance funds a one-time account,
@@ -12,14 +16,14 @@ Gloam built the same two actions without any account (`GloamMontraLauncher`, glo
 goes straight from the vault into Montra in **one transaction**, and every private launch shows the **same creator** on
 Montra: the launcher contract. That hides people better than a fresh seat per launch, and it costs less.
 
-This spec copies Gloam's design for the two one-off actions, launch and buy, and keeps seats only where an account
-has to live over time: claiming creator fees privately, holding a token for its rewards, and selling back into the
-private balance.
+This spec copies Gloam's design for the two one-off actions, launch and buy, and keeps seats only where an account has
+to live over time: claiming creator fees privately, holding a token for its rewards, and selling back into the private
+balance.
 
 ## How Gloam does it (what we copy)
 
-Read from `contracts/src/GloamMontraLauncher.sol` in Gloam's repository. It is written and fork-tested (17 tests
-against Montra's live contracts), but not deployed: `MONTRA_LAUNCHER_ADDRESS` is still empty in their app.
+Read from `contracts/src/GloamMontraLauncher.sol` in Gloam's repository. It is written and fork-tested (17 tests against
+Montra's live contracts), but not deployed: `MONTRA_LAUNCHER_ADDRESS` is still empty in their app.
 
 **One escrow per action.** The vault's cash-out proof has one free field, where the money goes. The launcher sets it to
 an escrow address worked out (CREATE2) from everything about the action:
@@ -57,41 +61,38 @@ No owner, no admin, no upgrade. It holds nothing between calls.
 **What Gloam's version does not do.** Tokens land at a fresh **public** address, not in the private balance. There is no
 private sell. Creator fees must go to public addresses named at launch and are claimed in public.
 
-## Cloak's version
+## Our version
 
-### The contract: `CloakMontraLauncher`
+### The contract: `PrivateMontraLauncher`
 
-Gloam's launcher, with the same escrow, refund and exit rules, built in Cloak's repository (`contracts-gloam/`), since
-this repo deploys no contracts. Differences from Gloam's:
+Gloam's launcher, with the same escrow, refund and exit rules. It lives in **this repo** (a `contracts/` folder, with
+its own deployment record), so the README's "this repo deploys no contracts" changes to "this repo deploys one contract,
+the Montra launcher". Differences from Gloam's:
 
-1. **Cloak's builder code.** The launch keeps Montra's builder attribution (ERC-8021, code `cloak`) that our current
-   launches append, so Montra Builders credits Cloak.
-2. **Fee recipients can be a seat that doesn't exist yet.** A seat's address comes from `CloakGloamBids.accountFor(key)`
-   before the seat is made. Naming it as a fee recipient costs nothing at launch, and the seat is made only when there
-   are fees worth claiming (see "Creator fees" below).
-3. **The first buy can go to a seat or to a fresh address**, the creator's choice, in the same transaction. A seat is
-   run by the page through the relay (no gas of your own, sells back into the private balance in one step). A fresh
-   address is a plain wallet key you can import anywhere.
+1. **Our builder code.** The launch keeps Montra's builder attribution (ERC-8021, code `cloak`) that our current
+   launches already append, so Montra Builders credits us (see "Builder code" below).
+2. **Fee recipients can be a seat that doesn't exist yet.** A seat's address comes from `accountFor(key)` on the seat
+   contract this site already uses, before the seat is made. Naming it as a fee recipient costs nothing at launch, and
+   the seat is made only when there are fees worth claiming (see "Creator fees").
+3. **The first buy can go to a seat or to a fresh address**, the creator's choice, in the same transaction.
 4. **The vault is Gloam's new post-quantum vault** on Elysium (`0x10c4b04c78c9d4713877f36f0ded13ac61f487e1`), with proofs
-   from Gloam's current SDK. Not the old vault, where deposits and swaps are paused since Dec 7 and Dec 9.
+   from Gloam's current SDK. Not the old vault, where deposits and swaps are paused since Dec 7 and Dec 9. Gloam's vault
+   is public infrastructure anyone can build on, as Gloam's own launcher does.
 
 Everything else is Gloam's: no owner, every approval set back to zero, nothing held between calls, leftovers from a
-refund to Cloak's treasury.
-
-**Decided Dec 9: our own launcher**, shipped before Gloam deploys theirs. (The alternative was Gloam's launcher, with
-one creator shared with Gloam's users but no builder code for Cloak and no first buy into a seat.)
+refund to this site's treasury.
 
 ### Launch, step by step
 
 What the person picks on the page: name, symbol, picture, socials, the Montra launch option, the supply, the first buy
-(optional), and the creator fee split.
+(optional) and where it goes, and the creator fee route.
 
 1. The page carves one private note of exactly `launch fee + first buy` (plus a little HYPE for gas where the first buy
    goes to a fresh address), from the private balance.
 2. It works out the fee route (below), the escrow address, a refund note and an exit key, and makes the cash-out proof
    naming the escrow.
-3. Cloak's relay sends `launch(...)` to the launcher. One transaction: note out of the vault, Montra launch, first buy
-   handed on.
+3. This site's relay sends `launch(...)` to the launcher. One transaction: note out of the vault, Montra launch, first
+   buy handed on.
 4. The page saves the launch (token, pool, fee route, the fee seat's key) on the device, encrypted like today's seats,
    so recovery finds it.
 
@@ -118,42 +119,41 @@ the shared launcher), but every fee power sits with the pool's **recipient**:
 | **100% to you** (default) | one address, share 10,000: your **fee seat**, or a fresh address of yours | You | You claim when you like. A fee seat claims and sends it back into your private balance as HYPE |
 | **A split** | two to four addresses, shares summing to 10,000. Montra makes a `FeeSplitter` clone and the pool pays it | Nobody: "a splitter or the holders cannot pull the lever" | Anyone calls `distribute()`. Each recipient collects its own share and can hand on only its own slot (`rotate`). Shares never change |
 | **Holders** | `address(1)` | Nobody, the fee is locked from birth | Paid to the token's holders as rewards |
-| **Builder slot** | one slot in a split, at most 20% (Montra's builder terms) | as a split | Cloak's treasury collects it |
+| **Builder slot** | one slot in a split, at most 20% (Montra's builder terms) | as a split | This site's treasury collects it |
 
 Montra refuses system contracts as recipients (its factory, the pool manager, the vault, the quote token, another
 launch's token or splitter). The launcher also refuses itself, Gloam's vault and zero.
 
-**Fee seat.** For "100% to you" the page works out a fee seat's address from a fresh key (`CloakGloamBids.accountFor`)
-and names it. The seat is made only when the fees cover the claim's gas 1.5 times. Then it claims and the HYPE goes
-back into the private balance. It runs when the person opens the page, since only their device holds the seat's key.
-A fresh public address works too, and is just as unlinked, but the person claims from it themselves and pays its gas.
+**Fee seat.** For "100% to you" the page works out a fee seat's address from a fresh key and names it. The seat is made
+only when the fees cover the claim's gas 1.5 times. Then it claims and the HYPE goes back into the private balance. It
+runs when the person opens the page, since only their device holds the seat's key. A fresh public address works too,
+and is just as unlinked, but the person claims from it themselves and pays its gas.
 
 **Builder code.** Montra pays a builder 25% of the protocol fee on a launch for 90 days, when the launch carries the
 builder's code (ERC-8021, appended after the factory call) and the launching contract is registered on Montra's
-builder desk. Cloak registers `CloakMontraLauncher` there (proof: its deploy transaction from Cloak's wallet).
+builder desk. We register `PrivateMontraLauncher` there (proof: its deploy transaction from our wallet).
 
 ### Buy, step by step
 
-1. The person picks a token and an amount, and where it goes (both offered, for the first buy at launch and for
-   every normal buy, Bob, Dec 9):
+The same for the first buy at launch and for every normal buy (Bob, Dec 9).
+
+1. The person picks a token, an amount, and where it goes:
    - **A seat**: a new holding seat, worked out from a fresh key. The tokens land at the seat's address in the buy
      transaction. The seat is made later, only when it needs to act (claim rewards or sell back into the private
-     balance). No gas of your own needed.
+     balance). Run by the page through the relay, so no gas of your own.
    - **A fresh address**: Gloam's behaviour. Tokens and a little gas HYPE go there. A plain wallet key the person can
      import into any wallet and use for as long as they like, paying its own gas.
-2. One note, the escrow, the refund note and the exit key, as in a launch. Cloak's relay sends `buy(...)`. One
+2. One note, the escrow, the refund note and the exit key, as in a launch. This site's relay sends `buy(...)`. One
    transaction.
-3. Tokens listed in the vault ($CLOAK today) don't need a seat: they should go back into the vault as a private note
-   through Cloak's router (router V5, note in, note out) once it serves the new vault. The page sends those there.
 
-What Montra and the chain see: a buy by the launcher, tokens to a fresh address. Not the wallet.
+What Montra and the chain see: a buy by the launcher, tokens to a fresh address or a seat. Not the wallet.
 
 ### How private a bought token is
 
-Only the person is hidden, not the position. Nobody can tell who bought: the money came out of the shared vault
-through a shared contract, and the relay sent it. But the token sits at a public address, a seat or a fresh one, and
-its balance, timing and every later move are public. Sending from it to a known wallet makes the link. Only a token the
-vault lists ($CLOAK, HYPE, USDC, KNTQ today) can be held truly shielded, so the page says this plainly on the Buy screen.
+Only the person is hidden, not the position. Nobody can tell who bought: the money came out of the shared vault through
+a shared contract, and the relay sent it. But the token sits at a public address, a seat or a fresh one, and its
+balance, timing and every later move are public. Sending from it to a known wallet makes the link. The Buy screen says
+this plainly.
 
 Fees and rewards a seat collects come back into the private balance when the person opens the page and they are worth
 more than 1.5 times the gas. It is not automatic in the background: only the person's device holds the seat's key.
@@ -177,15 +177,25 @@ transaction. A launch or a buy checks one cash-out proof, plus Montra's own work
 proof. Both are measured on a mainnet fork before anything ships. **Decided Dec 9:** if the refund path comes close to
 the limit, it is dropped, and a cash-out sent alone leaves only by the exit key.
 
-## What changes where
+## Kept apart from Cloak core
+
+| | How |
+|---|---|
+| The contract | `PrivateMontraLauncher`, in this repo, with its own deployment record |
+| The relay | Its own relay: the same keeper code run as a separate service with its own wallet, allowing only this site's contracts. Cloak's keeper and its allowlist are not touched |
+| Cloak's SDK | Used as a library, as today (`vendor/`). The launcher's calls live in `projects/montra`, not in the SDK |
+| Seats and receive addresses | The seat and receive contracts this site already uses, as they are, unchanged. When Cloak core redeploys them on Gloam's new vault, this site points at the new ones |
+| Name | Privacy on Elysium only. Independent and unofficial, as the README says |
+
+## What changes in this repo
 
 | Where | Change |
 |---|---|
-| Cloak repo, `contracts-gloam/` | `CloakMontraLauncher` and its fork tests against Montra's live registry, factory, router and pools, with real post-quantum proofs (unless Bob picks Gloam's launcher) |
-| Cloak's SDK | Launch and buy calls for the launcher: escrow key, refund note, exit key and signature, the fee seat's address |
-| Cloak's keeper (relay) | Accepts calls to the launcher. Refuses a launch or buy whose escrow is already used |
-| This repo, `projects/montra` | `launchPrivately` and `buyPrivately` through the launcher. The fee route takes a fee seat's address. Fee seat and holding seat made lazily. Recovery reads launcher events |
-| This repo, the Montra page | Launch and Buy screens show one step instead of three. Buy asks where the tokens go: hold privately (default) or a fresh address |
+| `contracts/` (new) | `PrivateMontraLauncher` and its fork tests against Montra's live registry, factory, router and pools, with real post-quantum proofs |
+| `relay/` (new) or a separate service | This site's own relay for the launcher's calls |
+| `projects/montra` | `launchPrivately` and `buyPrivately` through the launcher: escrow key, refund note, exit key and signature, the fee seat's address. Fee seat and holding seat made lazily. Recovery reads launcher events |
+| `apps/web`, the Montra page | Launch and Buy in one step instead of three. Buy asks where the tokens go: a seat or a fresh address |
+| `README.md` | The launcher, its address, and the relay |
 
 ## Tests
 
@@ -195,15 +205,51 @@ the limit, it is dropped, and a cash-out sent alone leaves only by the exit key.
   launcher, the vault or zero is refused; gas under 32 million for every path.
 - **End to end on the same fork:** a launch with a 100% fee seat, trades to make fees, then the fee seat made, claimed
   and the fees back in the private balance. A buy into a holding seat, rewards pushed to it, then sold back into the
-  private balance.
-- **Mainnet:** Montra is mainnet only, so after the fork runs, one small launch and one small buy with Bob's approval,
-  following D-21 in Cloak's repo (branch, tests, security review, then mainnet).
+  private balance. A buy to a fresh address.
+- **Mainnet:** Montra is mainnet only, so after the fork runs, one small launch and one small buy with Bob's approval.
 
 ## Decisions (Bob, Dec 9)
 
-1. Our own launcher (`CloakMontraLauncher`), ahead of Gloam's.
+1. Our own launcher, ahead of Gloam's.
 2. Every buy offers a seat or a fresh address, for the first buy and for normal buys.
 3. "100% to you" is the default fee route. Splits, holders and the builder slot are options.
 4. The refund path is dropped if gas gets tight. The exit key stays.
+5. Privacy on Elysium stays apart from Cloak core: its own contract and relay, no changes to Cloak's vaults, router or
+   keeper.
+6. The Montra vault idea is shelved (below).
 
-Next: `docs/montra-specs/MONTRA-VAULT.md`, a vault where Montra tokens are held as private notes.
+## Open questions
+
+1. Which wallet is this site's treasury (refund leftovers, the builder slot)?
+2. Where the relay runs (a second Render service next to Cloak's, or elsewhere)?
+
+---
+
+## Deprecated: a vault for Montra tokens
+
+**Shelved Dec 9 (Bob): too much work and custody for now. Kept here in case we need one later.**
+
+The idea: one vault, run by this site, that admits every Montra token automatically, so a buy lands as a private note
+and the position itself is hidden, not just the buyer. A buy would then offer a third choice, "into our vault", next to
+a seat and a fresh address.
+
+**How it would have worked.** Gloam's open-source vault code (MIT), plus an admission rule anyone can trigger: the
+vault checks from Montra's own contracts, never from the token's own answers, that Montra's registry knows the token's
+hook, that the hook holds a pool for this token registered by Montra's factory, and that the token's code is Montra's
+`LaunchToken`. Each admitted token gets small default caps (for example 1% of supply per deposit and 10% in total),
+raised only after 3 days in public. The launcher would buy with a HYPE note from Gloam's vault and deposit the tokens
+into the Montra vault as a note (made for the minimum accepted, since Montra's router swaps exact input), and sell the
+reverse way.
+
+**Why it was shelved, and what anyone reviving it must solve:**
+1. **Custody.** We would hold everyone's Montra tokens in a contract we run, and answer for it.
+2. **Holder rewards are lost.** Montra pushes rewards only to addresses with no code, and the vault can't claim for its
+   notes, since nobody knows who holds what inside it. Shielded holders earn nothing (or, if Montra excludes the vault
+   via `isExcluded`, its share goes to the public holders).
+3. **A small crowd.** A new vault starts empty, and a token with three private holders hides them poorly.
+4. **Proofs.** It should use Gloam's post-quantum proof checker, and the SDK must prove with it. A swap into it checks
+   two proofs (about 13 to 15 million gas) plus the swap.
+5. **Montra's token.** `LaunchToken` has `buyTaxRate`, `sellTaxRate`, `taxBps` and a `custodian`. A transfer in and out
+   must always move the exact amount, and nothing may freeze the vault's balance. Never checked.
+6. **Fake tokens and Montra changes.** Admission reads Montra's registry and hook. A new Montra hook would need its own
+   review.
