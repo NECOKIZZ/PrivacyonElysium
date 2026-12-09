@@ -69,8 +69,9 @@ this repo deploys no contracts. Differences from Gloam's:
 2. **Fee recipients can be a seat that doesn't exist yet.** A seat's address comes from `CloakGloamBids.accountFor(key)`
    before the seat is made. Naming it as a fee recipient costs nothing at launch, and the seat is made only when there
    are fees worth claiming (see "Creator fees" below).
-3. **The first buy can go into a holding seat** instead of a fresh address, in the same transaction, so the creator holds
-   their first buy privately, earns holder rewards on it, and can sell it back into the private balance later.
+3. **The first buy can go to a seat or to a fresh address**, the creator's choice, in the same transaction. A seat is
+   run by the page through the relay (no gas of your own, sells back into the private balance in one step). A fresh
+   address is a plain wallet key you can import anywhere.
 4. **The vault is Gloam's new post-quantum vault** on Elysium (`0x10c4b04c78c9d4713877f36f0ded13ac61f487e1`), with proofs
    from Gloam's current SDK. Not the old vault, where deposits and swaps are paused since Dec 7 and Dec 9.
 
@@ -114,17 +115,29 @@ default.
 
 ### Buy, step by step
 
-1. The person picks a token and an amount, and where it goes:
-   - **Hold privately** (default): a new holding seat, worked out from a fresh key. The tokens land at the seat's
-     address in the buy transaction. The seat is made later, only when it needs to act (claim rewards or sell).
-   - **To a fresh address**: Gloam's behaviour. Tokens and a little gas HYPE go there, and the person moves them as
-     they like.
+1. The person picks a token and an amount, and where it goes (both offered, for the first buy at launch and for
+   every normal buy, Bob, Dec 9):
+   - **A seat**: a new holding seat, worked out from a fresh key. The tokens land at the seat's address in the buy
+     transaction. The seat is made later, only when it needs to act (claim rewards or sell back into the private
+     balance). No gas of your own needed.
+   - **A fresh address**: Gloam's behaviour. Tokens and a little gas HYPE go there. A plain wallet key the person can
+     import into any wallet and use for as long as they like, paying its own gas.
 2. One note, the escrow, the refund note and the exit key, as in a launch. Cloak's relay sends `buy(...)`. One
    transaction.
 3. Tokens listed in the vault ($CLOAK today) don't need a seat: they should go back into the vault as a private note
    through Cloak's router (router V5, note in, note out) once it serves the new vault. The page sends those there.
 
 What Montra and the chain see: a buy by the launcher, tokens to a fresh address. Not the wallet.
+
+### How private a bought token is
+
+Only the person is hidden, not the position. Nobody can tell who bought: the money came out of the shared vault
+through a shared contract, and the relay sent it. But the token sits at a public address, a seat or a fresh one, and
+its balance, timing and every later move are public. Sending from it to a known wallet makes the link. Only a token the
+vault lists ($CLOAK, HYPE, USDC, KNTQ today) can be held truly shielded, so the page says this plainly on the Buy screen.
+
+Fees and rewards a seat collects come back into the private balance when the person opens the page and they are worth
+more than 1.5 times the gas. It is not automatic in the background: only the person's device holds the seat's key.
 
 ### What stays on seats
 
@@ -170,7 +183,7 @@ proof. Both must be measured on a mainnet fork before anything ships (open quest
 
 1. Our own launcher (builder code, first buy into a holding seat), or Gloam's once they deploy it (one shared creator
    with Gloam's users, nothing for us to deploy)?
-2. Keep "to a fresh address" as a buy option, or only "hold privately"?
+2. Decided Dec 9: both, a seat or a fresh address, for the first buy and for normal buys.
 3. Default fee split for a new launch: 100% mine, as now?
 4. Gas: if a forced refund (cash-out plus deposit proof) comes close to 32 million on the fork, do we drop the refund
    path and rely on exit only?
