@@ -78,9 +78,8 @@ this repo deploys no contracts. Differences from Gloam's:
 Everything else is Gloam's: no owner, every approval set back to zero, nothing held between calls, leftovers from a
 refund to Cloak's treasury.
 
-**Alternative: use Gloam's launcher itself, once they deploy it.** Then Cloak deploys nothing for this, and every
-private Montra launch, Gloam's and ours, shares one creator, which hides people better still. The cost: no builder
-code for Cloak, and no first buy straight into a holding seat. Bob decides (open question 1).
+**Decided Dec 9: our own launcher**, shipped before Gloam deploys theirs. (The alternative was Gloam's launcher, with
+one creator shared with Gloam's users but no builder code for Cloak and no first buy into a seat.)
 
 ### Launch, step by step
 
@@ -98,20 +97,40 @@ What the person picks on the page: name, symbol, picture, socials, the Montra la
 
 What Montra and the chain see: the launcher as creator, the first buy and where it went, the fee route. Not the wallet.
 
-### Creator fees
+### Creator fees (checked against Montra's docs, Dec 9)
 
-Montra pays a creator's share only when the recipient itself calls `claim` on Montra's hook (or `collect` on its fee
-splitter). Holder rewards are different: anyone can push them. So the split options are:
+Read from montramarkets.xyz/docs (fees, launching, builders, builder-terms, reference).
 
-| Share | Goes to | Claimed how |
-|---|---|---|
-| Mine | A **fee seat**: a seat address worked out from a fresh key, not made yet | The page makes and funds the seat only when the fees cover the claim's gas 1.5 times (today's "pays its own way" rule), claims, and sends the fees back into the private balance |
-| Holders | Montra's holders slot | Nothing to claim. Montra pays the token's holders |
-| Someone else | Any address the creator types, up to the 4-recipient limit | That address claims it, in public, as on any launch |
-| Cloak (builder) | Cloak's treasury, at most 20% of the creator side, as now | Cloak claims |
+**Who controls a pool's fees is the recipient, not the creator.** Montra calls the `launch` caller the creator (here,
+the shared launcher), but every fee power sits with the pool's **recipient**:
+- `claim(poolId, to)` and `claimTab`: the recipient only. Creator fees are never pushed: they wait in the hook until
+  the recipient claims them.
+- `updateRecipient(poolId, newRecipient)`: the recipient only, at any time. Unclaimed fees and the fee lever go with
+  it. **There is no accept step**, so the page must prove the new address is the person's before handing on.
+- `lowerTotalFee` and `lockFee` (the fee lever): the recipient, when it's a single address.
+- If `feeRecipients` is empty, the caller becomes the recipient. Through the launcher that would be the launcher, which
+  can't claim, so **every launch must name at least one recipient** (the launcher refuses an empty route).
 
-A launch must name at least one recipient (Gloam's rule, because the launcher can't claim). "Mine" at 100% is the
-default.
+**The routes Montra allows:**
+
+| Route | `feeRecipients` | Who holds the fee lever | How it's paid |
+|---|---|---|---|
+| **100% to you** (default) | one address, share 10,000: your **fee seat**, or a fresh address of yours | You | You claim when you like. A fee seat claims and sends it back into your private balance as HYPE |
+| **A split** | two to four addresses, shares summing to 10,000. Montra makes a `FeeSplitter` clone and the pool pays it | Nobody: "a splitter or the holders cannot pull the lever" | Anyone calls `distribute()`. Each recipient collects its own share and can hand on only its own slot (`rotate`). Shares never change |
+| **Holders** | `address(1)` | Nobody, the fee is locked from birth | Paid to the token's holders as rewards |
+| **Builder slot** | one slot in a split, at most 20% (Montra's builder terms) | as a split | Cloak's treasury collects it |
+
+Montra refuses system contracts as recipients (its factory, the pool manager, the vault, the quote token, another
+launch's token or splitter). The launcher also refuses itself, Gloam's vault and zero.
+
+**Fee seat.** For "100% to you" the page works out a fee seat's address from a fresh key (`CloakGloamBids.accountFor`)
+and names it. The seat is made only when the fees cover the claim's gas 1.5 times. Then it claims and the HYPE goes
+back into the private balance. It runs when the person opens the page, since only their device holds the seat's key.
+A fresh public address works too, and is just as unlinked, but the person claims from it themselves and pays its gas.
+
+**Builder code.** Montra pays a builder 25% of the protocol fee on a launch for 90 days, when the launch carries the
+builder's code (ERC-8021, appended after the factory call) and the launching contract is registered on Montra's
+builder desk. Cloak registers `CloakMontraLauncher` there (proof: its deploy transaction from Cloak's wallet).
 
 ### Buy, step by step
 
@@ -144,7 +163,7 @@ more than 1.5 times the gas. It is not automatic in the background: only the per
 | Action | How |
 |---|---|
 | Claim creator fees privately | Fee seat, made on first claim (above) |
-| Hold for holder rewards, claim them | Holding seat, as now. Rewards can also be pushed to it by anyone (Montra's `pushRewards`), so a seat may not need to act at all to receive them |
+| Hold for holder rewards, claim them | Holding seat, as now. Montra's `pushRewards` (anyone, for a 0.25% bounty) pays only addresses with no code, so it reaches a fresh address, and a seat **only until the seat is made**. Once made, the seat claims its rewards itself |
 | Sell back into the private balance | Holding seat, as now (`sellPrivately`) |
 | Buy more of a token already held | Launcher buy with the holding seat's address as `to`. No seat call |
 
@@ -155,7 +174,8 @@ events (`PrivateLaunch`, `PrivateBuy`).
 
 Gloam's post-quantum proofs cost about 6 to 9 million gas each to check on chain. Elysium allows 32 million per
 transaction. A launch or a buy checks one cash-out proof, plus Montra's own work. A forced refund checks one deposit
-proof. Both must be measured on a mainnet fork before anything ships (open question 4).
+proof. Both are measured on a mainnet fork before anything ships. **Decided Dec 9:** if the refund path comes close to
+the limit, it is dropped, and a cash-out sent alone leaves only by the exit key.
 
 ## What changes where
 
@@ -179,11 +199,11 @@ proof. Both must be measured on a mainnet fork before anything ships (open quest
 - **Mainnet:** Montra is mainnet only, so after the fork runs, one small launch and one small buy with Bob's approval,
   following D-21 in Cloak's repo (branch, tests, security review, then mainnet).
 
-## Open questions for Bob
+## Decisions (Bob, Dec 9)
 
-1. Our own launcher (builder code, first buy into a holding seat), or Gloam's once they deploy it (one shared creator
-   with Gloam's users, nothing for us to deploy)?
-2. Decided Dec 9: both, a seat or a fresh address, for the first buy and for normal buys.
-3. Default fee split for a new launch: 100% mine, as now?
-4. Gas: if a forced refund (cash-out plus deposit proof) comes close to 32 million on the fork, do we drop the refund
-   path and rely on exit only?
+1. Our own launcher (`CloakMontraLauncher`), ahead of Gloam's.
+2. Every buy offers a seat or a fresh address, for the first buy and for normal buys.
+3. "100% to you" is the default fee route. Splits, holders and the builder slot are options.
+4. The refund path is dropped if gas gets tight. The exit key stays.
+
+Next: `docs/montra-specs/MONTRA-VAULT.md`, a vault where Montra tokens are held as private notes.
