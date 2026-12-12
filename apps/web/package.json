@@ -20,7 +20,8 @@
     "@privacy-for-elysium/montra": "0.1.0",
     "@privacy-for-elysium/pantheon": "0.1.0",
     "lightweight-charts": "4.2.3",
-    "@privacy-for-elysium/activity": "0.1.0"
+    "@privacy-for-elysium/activity": "0.1.0",
+    "@privacy-for-elysium/hyperflow": "0.1.0"
   },
   "devDependencies": {
     "@types/react": "18.3.12",

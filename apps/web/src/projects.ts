@@ -47,4 +47,14 @@ export const PROJECTS: ProjectCard[] = [
     status: "live",
     site: "https://pantheonperps.com",
   },
+  {
+    id: "hyperflow",
+    name: "HyperFlow HI",
+    logo: "/projects/hyperflow/logo.svg",
+    logoBg: "#0b0b12",
+    tagline: "Pay for AI without your wallet or your name on it.",
+    blurb: "Buy HyperFlow's AI credits from your private balance, through a fresh AI identity. HyperFlow and the model still see your prompts.",
+    status: "live",
+    site: "https://hi.hyperflow.fun",
+  },
 ];

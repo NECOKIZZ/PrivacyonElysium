@@ -45,7 +45,10 @@ export const GLOAM_EXIT_FEE_BPS = 50n;
 /** The note to spend so that exactly `net` reaches the seat after Gloam's exit fee (rounded as the vault rounds). */
 export function grossFor(net: bigint, feeBps: bigint = GLOAM_EXIT_FEE_BPS): bigint {
   const arrived = (g: bigint) => g - ((g / 10_000n) * feeBps + ((g % 10_000n) * feeBps) / 10_000n);
-  let g = (net * 10_000n + (10_000n - feeBps) - 1n) / (10_000n - feeBps);
+  // the smallest note that delivers at least `net`: exactly `net` whenever the vault's rounding allows it, so a
+  // standard size arrives as that size (starting from the rounded-up estimate overshot it by a unit about half the time)
+  let g = (net * 10_000n) / (10_000n - feeBps);
+  if (g > 0n) g--;
   while (arrived(g) < net) g++;
   return g;
 }

@@ -12,6 +12,7 @@ import { ActivityPage } from "./pages/Activity";
 import { EloscapePage } from "./projects/eloscape/EloscapePage";
 import { MontraPage } from "./projects/montra/MontraPage";
 import { PantheonPage } from "./projects/pantheon/PantheonPage";
+import { HyperflowPage } from "./projects/hyperflow/HyperflowPage";
 
 function useRoute() {
   // old links (/#/eloscape) still land on the right page, at the clean address
@@ -32,6 +33,7 @@ function App() {
   if (route === "eloscape") return <EloscapePage />;
   if (route === "montra") return <MontraPage />;
   if (route === "pantheon") return <PantheonPage />;
+  if (route === "hyperflow") return <HyperflowPage />;
   return <Hub />;
 }
 

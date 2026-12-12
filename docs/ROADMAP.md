@@ -10,6 +10,7 @@ What Privacy on Elysium plans to build next. Nothing here is live until its row 
 | Montra: private launch and private trading (HYPE pairs) | Live on mainnet |
 | Pantheon: private perps through seats | Built and stress-tested on a mainnet fork (open, fill, cancel after 30 s, close, every dollar back, recovery). Pending one live $10 round trip before announcing |
 | Activity: private volume across all apps in USD, privacy health, relay status | Live |
+| HyperFlow HI: pay for AI credits from the private balance through an AI identity (Phase 0, no new contracts) | Built and tested on a mainnet fork against HyperFlow's real contract ([HYPERFLOW.md](HYPERFLOW.md)). Pending one live $5 round trip |
 
 ## Next
 
@@ -58,6 +59,13 @@ deposits and withdrawals, caps, optional proof of funds). Chrome Web Store revie
 Ethereum Foundation's Kohaku is taking (Vitalik called global unique addresses "a norm that needs to be broken"),
 Ambire shipped Privacy Pools transfers in its extension on 1 December 2026, and RAILGUN's wallets keep funds shielded
 and call dApps through an adapter contract. Nobody offers this on Elysium.
+
+### HyperFlow Phase 1: CloakAIPay
+
+A one-time payer contract per top-up, so buying credits needs no funded identity: the vault's proof pays the contract,
+which calls `buy` for the account and returns the money as notes if it fails. Spec only. It waits on HyperFlow
+confirming it credits an account whoever pays, a stable account id, and Gloam's new vaults. See
+[HYPERFLOW.md](HYPERFLOW.md).
 
 ### Cloaked Perps on Elysium's precompiles
 
