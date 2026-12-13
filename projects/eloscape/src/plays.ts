@@ -236,7 +236,7 @@ export async function sealAndSend(
   let r = await liveRound(pub);
   const lead = opts.leadSeconds ?? SEAL_LEAD_SECONDS;
   // too close to this round's close to make it: aim at the next one
-  const needed = lead + (opts.jitterSeconds ?? PIECE_SPACING_SECONDS) * (seats.length - 1) + 2;
+  const needed = lead + (opts.jitterSeconds ?? PIECE_SPACING_SECONDS) * (seats.length - 1) + 3;
   if (r.endTime - (await chainNow(pub)) < needed) {
     onStatus("Waiting for the next round");
     const id = r.id;
@@ -252,7 +252,8 @@ export async function sealAndSend(
   for (let i = 0; i < signed.length; i++) {
     const at = sendAt + i * spacing;
     while ((await chainNow(pub)) < at) await sleep(250);
-    if ((await chainNow(pub)) > r.endTime - 2) {
+    // a send takes a few seconds to land (the relay, then the next block): one that can't land before the close stays put
+    if ((await chainNow(pub)) > r.endTime - 3) {
       // too late to land in this round: the rest stays in its seats, safe, for Collect or a later play
       onStatus(`Round ${r.id} closed before ${signed.length - i} of ${signed.length} pieces were sent; they're still in your seats.`);
       break;

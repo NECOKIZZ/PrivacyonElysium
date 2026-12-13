@@ -6,6 +6,7 @@ import {
 } from "@privacy-for-elysium/hyperflow";
 import { collectUsdc } from "@privacy-for-elysium/pantheon";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
+import { OldBalance } from "../../pages/OldBalance";
 import { CHAIN, RPC_URL, connectWallet, publicClient, visible } from "../../wallet";
 import { fallbackFor, privateHype, sweepFallbacks, unlockPrivate, type Private } from "../../privacy";
 
@@ -245,6 +246,7 @@ export function HyperflowPage() {
         </p>
       </section>
 
+      {p && <OldBalance priv={p.priv} onMoved={refresh} />}
       <div className="notice">
         <b>{DISCLOSURE}</b> Your IP is visible to HyperFlow too; use a VPN or Tor if that matters. <b>Not run by HyperFlow.</b> Independent and
         unofficial. {NO_WITHDRAW} HyperFlow's payment contract can be changed by a single key, so this page caps a top-up at {usd(MAX_TOP_UP)}. Your

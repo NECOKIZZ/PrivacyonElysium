@@ -10,7 +10,7 @@ const ROOT = join(import.meta.dirname, "..");
 const DIR = join(ROOT, "projects", "montra", "contracts");
 const solc = process.env.SOLC ?? join(homedir(), ".cache", "hardhat-nodejs", "compilers-v3", "linux-amd64", "solc-linux-amd64-v0.8.28+commit.7893614a");
 if (!existsSync(solc)) throw new Error(`solc 0.8.28 not found at ${solc}: set SOLC`);
-const files = ["CloakFeeBox.sol", "CloakMontraLauncher.sol"];
+const files = ["CloakFeeBox.sol", "CloakLaunchEscrow.sol", "CloakMontraLauncher.sol"];
 const input = {
   language: "Solidity",
   sources: Object.fromEntries(files.map((f) => [f, { content: readFileSync(join(DIR, f), "utf8") }])),

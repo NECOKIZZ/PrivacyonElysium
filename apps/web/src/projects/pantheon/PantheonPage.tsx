@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatEther, formatUnits, isAddress, parseEther, parseUnits, type Address, type WalletClient } from "viem";
 import { fromJson, toJson } from "@cloakely/sdk";
-import { fallbackIndex, grossFor, recoverSeats, seatDaysLeft, type Seat } from "@privacy-for-elysium/eloscape";
+import { fallbackIndex, grossFor, recoverAllSeats, seatDaysLeft, type Seat } from "@privacy-for-elysium/eloscape";
 import {
   FEE_HYPE, PANTHEON_SEAT_LABELS, USDC, acceptable, cancelPrivately, closePrivately, collectUsdc, engineOf, feedMarkets, keyOf, liquidationPrice, market, openPrivately, positionView, px18,
   recoverPantheon, roomOnChain, roomUsd, settlePrivately,
   type FeedMarket, type MarketRules, type PositionView, type PrivatePosition,
 } from "@privacy-for-elysium/pantheon";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
+import { OldBalance } from "../../pages/OldBalance";
 import { connectWallet, publicClient, visible } from "../../wallet";
 import { fallbackFor, fallbackOf, privateHype, sweepFallbacks, unlockPrivate, type Private } from "../../privacy";
 import { Chart, type Line } from "./Chart";
@@ -273,7 +274,7 @@ export function PantheonPage() {
         sweepFallbacks(u.priv, u.address).catch((e) => console.warn("fallback sweep:", e));
         // positions this device doesn't know (a new device, cleared storage): found again from the chain
         (async () => {
-          const found = await recoverSeats(u.core, { labels: PANTHEON_SEAT_LABELS, receiveAddress: (n) => u.priv.receiveAddress(n) });
+          const found = await recoverAllSeats(u.core, u.priv.legacy[0]?.core, { labels: PANTHEON_SEAT_LABELS, receiveAddress: (n) => u.priv.receiveAddress(n) });
           const got = await recoverPantheon(publicClient, found, PANTHEON_FEED);
           const bk = pantheonBook(u.address);
           const b = bk.load();
@@ -448,6 +449,7 @@ export function PantheonPage() {
         </p>
       </section>
 
+      {p && <OldBalance priv={p.priv} onMoved={refresh} />}
       <div className="notice">
         <b>Not run by Pantheon.</b> Independent and unofficial. Orders go to Pantheon's own engine under its rules, fees and limits. Your money sits in
         Gloam's shielded vault; Gloam keeps 0.5% when it leaves. <b>Privacy depends on how busy the vault is:</b> if you shield $500 and open $500 a

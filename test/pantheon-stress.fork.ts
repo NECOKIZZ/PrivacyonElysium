@@ -11,8 +11,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createPublicClient, createWalletClient, formatEther, formatUnits, http, parseAbi, parseEther, toHex, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
-import { GloamPrivate, elysium, gloamProvers, type GloamCore } from "@cloakely/sdk";
-import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, fallbackIndex, recoverSeats, type ReceiveRoute } from "../projects/eloscape/src/index.js";
+import { GloamPrivate, elysium, gloamProvers, type GloamCore, walletCoreSubmitter } from "@cloakely/sdk";
+import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, fallbackIndex, recoverSeats, type ReceiveRoute, privacyUnlockConfig } from "../projects/eloscape/src/index.js";
 import {
   ABI, PANTHEON_POOL, PANTHEON_SEAT_LABELS, USDC, acceptable, cancelPrivately, collectUsdc, closePrivately, engineOf, feedMarkets, market, openPrivately, positionView, recoverPantheon, roomUsd, settlePrivately,
 } from "../projects/pantheon/src/index.js";
@@ -56,10 +56,12 @@ const as = (a: Address) => createWalletClient({ chain, account: a, transport: T 
 const alice = wallet(KEYS.alice), relayer = wallet(KEYS.relayer);
 for (const a of [alice, relayer]) await setBalance(a.account.address, parseEther("500"));
 
+/** Sends a call too big for one transaction (a post-quantum spend) in parts through GloamProofStage, as Cloak's relay does. */
+const staged = walletCoreSubmitter(pub, relayer as never);
 /** Stand-in for Cloak's relay: sends the exact call it is given, from its own wallet. */
 const sent: Hex[] = [];
 async function submit(call: { kind: string; to: Address; data: Hex }): Promise<Hex> {
-  const hash = await relayer.sendTransaction({ to: call.to, data: call.data });
+  const hash = await staged(call as never);
   const r = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
   if (r.status !== "success") throw new Error(`relayed ${call.kind} reverted (${hash})`);
   sent.push(hash);
@@ -94,9 +96,7 @@ try {
   let saved: unknown[] = [];
   const A = await GloamPrivate.unlock(alice, {
     publicClient: pub, chainId: ELYSIUM_MAINNET,
-    gloamVault: { pool: PRIVACY.gloamVault, poolBlock: PRIVACY.gloamVaultBlock },
-    payMemo: PRIVACY.memoBoard, whype: PRIVACY.whype, bids: PRIVACY.bids, receive: PRIVACY.receive,
-    provers: gloamProvers(), submit, logChunk: 50_000n,
+    ...privacyUnlockConfig(), submit, logChunk: 50_000n,
     records: { load: () => saved as never, save: (x: unknown[]) => (saved = x) },
   } as never);
   const core = A.cores[0] as GloamCore;
@@ -177,9 +177,7 @@ try {
   log("5 · A new device finds all five again from the chain");
   const B = await GloamPrivate.unlock(alice, {
     publicClient: pub, chainId: ELYSIUM_MAINNET,
-    gloamVault: { pool: PRIVACY.gloamVault, poolBlock: PRIVACY.gloamVaultBlock },
-    payMemo: PRIVACY.memoBoard, whype: PRIVACY.whype, bids: PRIVACY.bids, receive: PRIVACY.receive,
-    provers: gloamProvers(), submit, logChunk: 50_000n,
+    ...privacyUnlockConfig(), submit, logChunk: 50_000n,
     records: { load: () => [] as never, save: () => {} },
   } as never);
   const found = await recoverPantheon(pub, await recoverSeats(B.cores[0] as GloamCore, { labels: PANTHEON_SEAT_LABELS, receiveAddress: (n) => B.receiveAddress(n), logChunk: 50_000n }));

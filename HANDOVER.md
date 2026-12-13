@@ -39,8 +39,8 @@ on chain 99901, its `CORS_ORIGINS` already allows `https://elysium.oncloak.xyz`,
 
 ## 5. Optional
 
-- `@cloakely/sdk` on npm (0.9.2) predates the Gloam features. This repo vendors a build of Cloak's source at
-  `6d5470b` (`vendor/`). Publishing a new SDK version lets this repo depend on npm instead.
+- Every package depends on `@cloakely/sdk` 1.0.2 from npm: Gloam's post-quantum vault (new address, proofs staged in
+  parts through Gloam's proof stage), with the old vault kept for moving out only (the pages' "Move it" banner).
 - Sealed Play keeps the signed play on the device. A public drand-timelocked copy (so anyone can send it if the tab
   closes) would need a small board contract; not built.
 

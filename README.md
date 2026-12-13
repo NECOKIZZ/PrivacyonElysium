@@ -68,7 +68,6 @@ Gloam's vault. Privacy grows with use: the more people use the vault, the harder
 apps/web/               the site: hub ("Privacy on Elysium") and one page per project (Vite + React)
 projects/eloscape/      the Eloscape integration on @cloakely/sdk (no UI)
 test/eloscape.fork.ts   end to end on a fork of Elysium mainnet, real proofs, real contracts
-vendor/                 @cloakely/sdk built from Cloak's source (commit 6d5470b): the Gloam features aren't on npm yet
 docs/                   what was checked on chain, and how
 ```
 

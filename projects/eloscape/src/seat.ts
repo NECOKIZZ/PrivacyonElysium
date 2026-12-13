@@ -16,7 +16,7 @@
 import { encodeFunctionData, parseAbi, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { CLOAK_GLOAM_BIDS_ABI, gloamFinishBid, type GloamBidKey, type GloamBidRecord, type GloamCore } from "@cloakely/sdk";
-import { HYPE, PRIVACY, ELOSCAPE } from "./config.js";
+import { HYPE, LEGACY_PRIVACY, PRIVACY, ELOSCAPE } from "./config.js";
 
 const VAULT_ABI = parseAbi([
   "function unshield(bytes proof, bytes32 root, bytes32 nullifier, address asset, address to, uint256 amount)",
@@ -42,8 +42,13 @@ export function arrivedOf(amount: bigint, feeBps: bigint): bigint {
   return amount - ((amount / 10_000n) * feeBps + ((amount % 10_000n) * feeBps) / 10_000n);
 }
 
-export async function exitFeeBps(pub: PublicClient): Promise<bigint> {
-  return BigInt(await pub.readContract({ address: PRIVACY.gloamVault, abi: VAULT_ABI, functionName: "withdrawFeeBps" }));
+export async function exitFeeBps(pub: PublicClient, vault: Address = PRIVACY.gloamVault): Promise<bigint> {
+  return BigInt(await pub.readContract({ address: vault, abi: VAULT_ABI, functionName: "withdrawFeeBps" }));
+}
+
+/** The vault a seat's note came from: Gloam's post-quantum vault, or the old one for a seat on Cloak's old escrow. */
+export function seatVault(seat: Pick<Seat, "bids">): Address {
+  return seat.bids.toLowerCase() === LEGACY_PRIVACY.bids.toLowerCase() ? LEGACY_PRIVACY.gloamVault : PRIVACY.gloamVault;
 }
 
 /**
@@ -78,6 +83,8 @@ export async function openSeat(
 
 export interface SignedSeatCall {
   seat: Address;
+  /** The escrow the seat lives in (Cloak's current one, or the old one for a seat opened before the switch). */
+  bids?: Address;
   target: Address;
   value: bigint;
   data: Hex;
@@ -102,11 +109,11 @@ export async function signSeatCall(
   const digest = (await pub.readContract({ address: seat.bids, abi: BIDS, functionName: "callDigest", args: [seat.account, call.target, value, call.data, n] })) as Hex;
   const signature = await privateKeyToAccount(core.exitKeyFor(seat.key.nullifier)).sign({ hash: digest });
   const tx = encodeFunctionData({ abi: BIDS, functionName: "ownerCall", args: [seat.key, call.target, value, call.data, signature] });
-  return { seat: seat.account, target: call.target, value, data: call.data, nonce: n, tx };
+  return { seat: seat.account, bids: seat.bids, target: call.target, value, data: call.data, nonce: n, tx };
 }
 
 export function sendSeatCall(core: GloamCore, signed: SignedSeatCall): Promise<Hex> {
-  return core.config.submit({ kind: "escrow", to: PRIVACY.bids, data: signed.tx });
+  return core.config.submit({ kind: "escrow", to: signed.bids ?? PRIVACY.bids, data: signed.tx });
 }
 
 export async function seatCall(core: GloamCore, seat: Seat, call: { target: Address; value?: bigint; data: Hex }): Promise<Hex> {
@@ -115,7 +122,7 @@ export async function seatCall(core: GloamCore, seat: Seat, call: { target: Addr
 
 /** Has the seat's note left the vault (its unshield landed)? Calls from the seat need that first. */
 export async function seatFunded(pub: PublicClient, seat: Seat): Promise<boolean> {
-  return pub.readContract({ address: PRIVACY.gloamVault, abi: VAULT_ABI, functionName: "isSpent", args: [seat.key.nullifier] });
+  return pub.readContract({ address: seatVault(seat), abi: VAULT_ABI, functionName: "isSpent", args: [seat.key.nullifier] });
 }
 
 /**

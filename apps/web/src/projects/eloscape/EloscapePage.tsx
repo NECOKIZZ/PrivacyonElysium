@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatEther, isAddress, parseEther, type Address, type WalletClient } from "viem";
 import {
-  ELOSCAPE, GRID, MIN_DEPLOY, SEAL_LEAD_SECONDS, eloSwapFloor, GLOAM_EXIT_FEE_BPS, RANDOM_WIDTHS, STRATEGIES, collect, grossFor, recoverSeats, randomBlocks, strategyBlocks, strategyOf, liveRound, owed, privateAuto, privatePlay, sealedPlay, sendSeatElo, splitPlay, splitSizes,
+  ELOSCAPE, GRID, MIN_DEPLOY, SEAL_LEAD_SECONDS, eloSwapFloor, GLOAM_EXIT_FEE_BPS, RANDOM_WIDTHS, STRATEGIES, collect, grossFor, recoverAllSeats, randomBlocks, strategyBlocks, strategyOf, liveRound, owed, privateAuto, privatePlay, sealedPlay, sendSeatElo, splitPlay, splitSizes,
   type LiveRound, type Seat,
 } from "@privacy-for-elysium/eloscape";
 import { Footer, REPO, SDK_DOCS, TopBar, go } from "../../pages/chrome";
+import { OldBalance } from "../../pages/OldBalance";
 import { connectWallet, publicClient, visible } from "../../wallet";
 import { GAME_ABI } from "@privacy-for-elysium/eloscape";
 import { fallbackOf, privateHype, receiveRoute, seatBook, sweepFallbacks, sweepSeatFallbacks, unlockPrivate, type Private } from "../../privacy";
@@ -271,7 +272,7 @@ export function EloscapePage() {
       setStatus("");
       sweepFallbacks(u.priv, u.address).catch((e) => console.warn("fallback sweep:", e)); // a timed-out seat's funds, back into the private balance
       // seats this device doesn't know (a new device, cleared storage): found again from the chain, kept if they hold anything
-      recoverSeats(u.core, { labels: [ELOSCAPE.game], receiveAddress: (n) => u.priv.receiveAddress(n) })
+      recoverAllSeats(u.core, u.priv.legacy[0]?.core, { labels: [ELOSCAPE.game], receiveAddress: (n) => u.priv.receiveAddress(n) })
         .then(async (found) => {
           const b = seatBook(u.address);
           const known = new Set(b.load().map((x) => x.account.toLowerCase()));
@@ -495,6 +496,7 @@ export function EloscapePage() {
         </p>
       </section>
 
+      {p && <OldBalance priv={p.priv} onMoved={refresh} />}
       <div className="notice">
         <b>Not run by Eloscape.</b> Independent and unofficial. Plays go to Eloscape's own contract (
         <a href={EXPLORER + ELOSCAPE.game} target="_blank" rel="noreferrer">{short(ELOSCAPE.game)}</a>) under its rules and fees. Your HYPE sits in

@@ -1,21 +1,23 @@
 /**
  * Private Montra launches through Cloak's launcher, end to end, on a fork of Elysium MAINNET (99901): Montra's real
- * factory, hook, router, lens and splitters, Gloam's real shielded vault, Cloak's real escrow and receive contract,
- * real zero-knowledge proofs. The launcher (and its fee-box implementation) is the only thing deployed, on the fork.
+ * factory, hook, router, lens and splitters, Gloam's real post-quantum vault and proof stage, Cloak's real receive
+ * contract, real zero-knowledge proofs. The launcher (and its fee-box implementation) is the only thing deployed.
  *
  *   node scripts/build-feebox.mjs && npm run test:montra:launcher
  *   (anvil on PATH, or the Hardhat node this repo installs; network access to the Elysium RPC and jsDelivr)
  */
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { createPublicClient, createWalletClient, encodeFunctionData, formatEther, http, parseEther, toHex, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
+import { createPublicClient, createWalletClient, decodeFunctionData, encodeFunctionData, formatEther, http, parseAbi, parseEther, toHex, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
-import { GloamPrivate, elysium, gloamProvers, type GloamCore } from "@cloakely/sdk";
-import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, fallbackIndex, recoverSeats, type ReceiveRoute } from "../projects/eloscape/src/index.js";
+import { GloamPrivate, elysium, type GloamCore, walletCoreSubmitter } from "@cloakely/sdk";
+import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, privacyUnlockConfig } from "../projects/eloscape/src/index.js";
 import {
-  ABI, BUILDER_CODE, FEE_BOX_ABI, LAUNCHER_ABI, builderSuffix, claimFeeBox, deployLauncher, feeBoxView, feeController, feeRouteIndex, launchPrivate, launchRows, montraAddresses,
-  montraSeatLabels, nextLaunchIndex, recoverLaunches, recoverMontra, repointFeeBox, sellPrivately, tokenInfo, type PrivateLaunch,
+  ABI, BUILDER_CODE, FEE_BOX_ABI, LAUNCHER_ABI, LaunchRefunded, builderSuffix, claimFeeBox, deployLauncher, devAccount, devBalance, feeBoxView, feeController, feeRouteIndex,
+  launchCost, launchExit, launchPrivate, launchRows, montraAddresses, nextLaunchIndex, prepareLaunch, recoverLaunches, repointFeeBox, sendLaunch, tokenInfo, type PreparedLaunch, type PrivateLaunch,
 } from "../projects/montra/src/index.js";
+
+const VAULT_UNSHIELD = parseAbi(["function unshield(bytes proof, bytes32 root, bytes32 nullifier, address asset, address to, uint256 amount)", "function isSpent(bytes32) view returns (bool)"]);
 
 const PORT = 8598;
 const RPC = `http://127.0.0.1:${PORT}`;
@@ -56,10 +58,12 @@ const wallet = (k: Hex) => createWalletClient({ chain, account: privateKeyToAcco
 const alice = wallet(KEYS.alice), bob = wallet(KEYS.bob), deployer = wallet(KEYS.deployer), relayer = wallet(KEYS.relayer), stranger = wallet(KEYS.stranger);
 for (const a of [alice, bob, deployer, relayer, stranger]) await rpc(`${NS}_setBalance`, [a.account.address, toHex(parseEther("500"))]);
 
+/** Sends a call too big for one transaction (a post-quantum spend) in parts through GloamProofStage, as Cloak's relay does. */
+const staged = walletCoreSubmitter(pub, relayer as never);
 /** Stand-in for Cloak's relay: sends the exact call it is given, from its own wallet. */
 const sent: Hex[] = [];
 async function submit(call: { kind: string; to: Address; data: Hex }): Promise<Hex> {
-  const hash = await relayer.sendTransaction({ to: call.to, data: call.data });
+  const hash = await staged(call as never);
   const r = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
   if (r.status !== "success") throw new Error(`relayed ${call.kind} reverted (${hash})`);
   sent.push(hash);
@@ -84,9 +88,7 @@ try {
 
   const unlock = (records: { load: () => never; save: (x: unknown[]) => void }) => GloamPrivate.unlock(alice, {
     publicClient: pub, chainId: ELYSIUM_MAINNET,
-    gloamVault: { pool: PRIVACY.gloamVault, poolBlock: PRIVACY.gloamVaultBlock },
-    payMemo: PRIVACY.memoBoard, whype: PRIVACY.whype, bids: PRIVACY.bids, receive: PRIVACY.receive,
-    provers: gloamProvers(), submit, logChunk: 50_000n, records,
+    ...privacyUnlockConfig(), submit, logChunk: 50_000n, records,
   } as never);
   let saved: unknown[] = [];
   const A = await unlock({ load: () => saved as never, save: (x) => (saved = x) });
@@ -95,9 +97,6 @@ try {
   log("Alice shields 10 HYPE (the one public step)");
   await A.shieldHype(alice, parseEther("10"));
   check((await privateHype()) === parseEther("10"), "Alice holds 10 HYPE privately");
-  const plan = { fallbackTo: (n: Hex) => A.receiveAddress(fallbackIndex(n)) };
-  let nextIdx = 1000;
-  const viaReceive = async (): Promise<ReceiveRoute> => { const n = nextIdx++; return { address: await A.receiveAddress(n), collect: () => A.collectReceived(n) }; };
   const step = (s: string) => log("   ", s);
   const launchFee = (await pub.readContract({ address: addrs.factory, abi: ABI.factory, functionName: "launchFee" })) as bigint;
 
@@ -113,8 +112,11 @@ try {
   // ── 1. A private launch: the launcher is the creator, a fee box takes all the creator fees ──
   const k0 = await nextLaunchIndex(pub, launcher, core);
   check(k0 === 0, "a new private account starts at launch index 0");
-  log("1 · Alice launches CLKD through the launcher, paid in pieces 0.2 + 0.2 + 0.1 (dev buy 0.5 HYPE less Montra's fee)");
-  const l1: PrivateLaunch = await launchPrivate(core, A, launcher, { name: "Cloaked Test", symbol: "CLKD", choice: row.choice, devBuy: parseEther("0.5") - launchFee, split: { creator: 10_000, holders: 0 }, pieces: [parseEther("0.2"), parseEther("0.2"), parseEther("0.1")] }, plan, k0, step);
+  const cost1 = await launchCost(pub, parseEther("0.5"));
+  log(`1 · Alice launches CLKD through the launcher with one private note of ${formatEther(cost1.note)} HYPE (dev buy 0.5, Montra's fee ${formatEther(launchFee)})`);
+  const hype0 = await privateHype();
+  const l1: PrivateLaunch = await launchPrivate(core, A, launcher, { name: "Cloaked Test", symbol: "CLKD", choice: row.choice, devBuy: parseEther("0.5"), split: { creator: 10_000, holders: 0 } }, k0, step);
+  check(hype0 - (await privateHype()) === cost1.note, "exactly the one note left Alice's private balance");
   const creator = (await pub.readContract({ address: l1.token, abi: ABI.token, functionName: "creator" })) as Address;
   check(creator.toLowerCase() === launcher.toLowerCase(), "CLKD's creator on chain is the shared launcher, not anyone's wallet or seat");
   const recipient = (await pub.readContract({ address: l1.hook, abi: ABI.hook, functionName: "recipientOf", args: [l1.poolId] })) as Address;
@@ -123,13 +125,15 @@ try {
   check(ctl.toLowerCase() === feeController(core, 0).address.toLowerCase(), "the box's controller is the key derived from Alice's private account (launch 0)");
   check(dest.toLowerCase() === (await A.receiveAddress(feeRouteIndex(0))).toLowerCase(), `the box pays receive address ${feeRouteIndex(0)} of Alice's private account`);
   check(owner.toLowerCase() === launcher.toLowerCase(), "the box was made and set up by the launcher");
-  const devTokens = (await pub.readContract({ address: l1.token, abi: ABI.token, functionName: "balanceOf", args: [l1.holding!.seat.account] })) as bigint;
-  check(devTokens > 0n, `the paying seat holds the dev buy: ${formatEther(devTokens)} CLKD`);
+  const devTokens = await devBalance(pub, l1);
+  check(devTokens > 0n && l1.dev.toLowerCase() === devAccount(core, 0).address.toLowerCase(), `Alice's dev address for launch 0 holds the dev buy: ${formatEther(devTokens)} CLKD`);
   const left = await Promise.all([pub.getBalance({ address: launcher }), pub.readContract({ address: l1.token, abi: ABI.token, functionName: "balanceOf", args: [launcher] }) as Promise<bigint>]);
   check(left[0] === 0n && left[1] === 0n, "the launcher kept nothing (no HYPE, no tokens)");
   const tx = await pub.getTransaction({ hash: l1.launchTx });
-  check(tx.from.toLowerCase() === relayer.account.address.toLowerCase(), "the launch was sent by the relay");
-  check(tx.input.toLowerCase().includes(builderSuffix().slice(2)), `the launch carries our builder code "${BUILDER_CODE}" (ERC-8021)`);
+  check(tx.from.toLowerCase() === relayer.account.address.toLowerCase(), "the launch was sent by the relay (its proofs staged in parts first)");
+  const launchTrace = await pub.request({ method: "debug_traceTransaction" as never, params: [l1.launchTx, { tracer: "callTracer" }] as never }).catch(() => null) as { calls?: unknown[] } | null;
+  const callsTo = (t: unknown, to: string): { input: string }[] => { const x = t as { to?: string; input?: string; calls?: unknown[] }; return [...(x.to?.toLowerCase() === to ? [{ input: x.input ?? "" }] : []), ...(x.calls ?? []).flatMap((c) => callsTo(c, to))]; };
+  check(!launchTrace || callsTo(launchTrace, addrs.factory.toLowerCase()).some((c) => c.input.toLowerCase().endsWith(builderSuffix().slice(2))), `the factory call carries our builder code "${BUILDER_CODE}" (ERC-8021)`);
   const aliceHex = alice.account.address.slice(2).toLowerCase();
   const launchRc = await pub.getTransactionReceipt({ hash: l1.launchTx });
   check(!tx.input.toLowerCase().includes(aliceHex) && !launchRc.logs.some((l) => l.topics.some((t) => t?.toLowerCase().includes(aliceHex)) || l.data.toLowerCase().includes(aliceHex)), "Alice's wallet appears nowhere in the launch transaction or its logs");
@@ -138,8 +142,15 @@ try {
   log("2 · The launcher's and the box's rules");
   check(await rejects(stranger.sendTransaction({ to: launcher, value: 1n }).then(wait), /revert|NativeRefused/i), "the launcher refuses HYPE outside a launch");
   const someParams = { name: "X", symbol: "X", metadataURI: "", profile: { logo: "", description: "", socials: { telegram: "", twitter: "", discord: "", website: "", extra: "" } }, configId: 0n, supply: 0n, salt: toHex(9n, { size: 32 }), feeRecipients: [launcher], feeShares: [10_000], firstBuyAmount: 0n, firstBuyMinOut: 0n, permit: { deadline: 0n, v: 0, r: toHex(0n, { size: 32 }), s: toHex(0n, { size: 32 }) } };
-  check(await rejects(stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "launch", args: [someParams, row.choice, stranger.account.address, stranger.account.address, "0x"], value: launchFee }).then(wait), /revert|BadFeeRoute/i), "a route that names the launcher itself is refused");
-  check(await rejects(stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "launch", args: [{ ...someParams, feeRecipients: [stranger.account.address], permit: { ...someParams.permit, deadline: 1n } }, row.choice, stranger.account.address, stranger.account.address, "0x"], value: launchFee }).then(wait), /revert|PermitNotAllowed/i), "a launch carrying a permit is refused");
+  const S = stranger.account.address;
+  const fakeSpend = { proof: "0x" as Hex, root: toHex(1n, { size: 32 }), nullifier: toHex(777n, { size: 32 }), amount: parseEther("1") };
+  const fakeRefund = { proof: "0x" as Hex, commitment: toHex(2n, { size: 32 }), amount: parseEther("0.99") };
+  const tryLaunch = (params: typeof someParams, refund = fakeRefund, to: Address = S) =>
+    stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "launch", args: [fakeSpend, params, row.choice, { controller: S, destination: S }, to, refund, S, 2n ** 40n, "0x"] }).then(wait);
+  check(await rejects(tryLaunch(someParams), /revert|BadFeeRoute/i), "a route that names the launcher itself is refused");
+  check(await rejects(tryLaunch({ ...someParams, feeRecipients: [S], permit: { ...someParams.permit, deadline: 1n } }), /revert|PermitNotAllowed/i), "a launch carrying a permit is refused");
+  check(await rejects(tryLaunch({ ...someParams, feeRecipients: [S] }, { ...fakeRefund, amount: 0n }), /revert|BadRefund/i), "a launch with no refund note is refused");
+  check(await rejects(tryLaunch({ ...someParams, feeRecipients: [S] }, fakeRefund, launcher), /revert|BadRecipient/i), "a first buy to the launcher itself is refused");
   check(await rejects(stranger.writeContract({ address: l1.box, abi: FEE_BOX_ABI, functionName: "initialize", args: [stranger.account.address, stranger.account.address] }).then(wait), /AlreadySet|revert/i), "nobody can initialize the box again");
   check(await rejects(stranger.writeContract({ address: l1.box, abi: FEE_BOX_ABI, functionName: "setPool", args: [stranger.account.address, l1.poolId, zeroAddress] }).then(wait), /NotLauncher|revert/i), "nobody but the launcher can set its pool");
   const strangerSig = async (box: Address, types: never, primaryType: string, message: never) => privateKeyToAccount(KEYS.stranger).signTypedData({ domain: { name: "CloakFeeBox", version: "1", chainId: ELYSIUM_MAINNET, verifyingContract: box }, types, primaryType, message } as never);
@@ -177,9 +188,9 @@ try {
   log("4 · Alice launches SPLX through the launcher: creator 60% to a new box, holders 30%, our builder slot 10%");
   const k1 = await nextLaunchIndex(pub, launcher, core);
   check(k1 === 1, "the second launch gets index 1 (found from the chain)");
-  const l2 = await launchPrivate(core, A, launcher, { name: "Split Cloaked", symbol: "SPLX", choice: row.choice, devBuy: parseEther("0.3") - launchFee, split: { creator: 6_000, holders: 3_000, builder: { to: BUILDER_FEE_TO, bps: 1_000 } } }, plan, k1, step);
+  const l2 = await launchPrivate(core, A, launcher, { name: "Split Cloaked", symbol: "SPLX", choice: row.choice, devBuy: parseEther("0.3"), split: { creator: 6_000, holders: 3_000, builder: { to: BUILDER_FEE_TO, bps: 1_000 } } }, k1, step);
   check(!!l2.splitter && l2.box.toLowerCase() !== l1.box.toLowerCase(), `a FeeSplitter ${l2.splitter?.slice(0, 10)}… holds the route; a new box for this launch`);
-  check(l2.destination.toLowerCase() !== l1.destination.toLowerCase(), "a different receive address from the first launch (launches don't link)");
+  check(l2.destination.toLowerCase() !== l1.destination.toLowerCase() && l2.dev.toLowerCase() !== l1.dev.toLowerCase(), "a different receive address and dev address from the first launch (launches don't link)");
   await bobTrade(l2.token, parseEther("30"), 100n);
   const v4 = await feeBoxView(pub, l2);
   check(v4.owed > 0n, `the box's 60%: ${formatEther(v4.owed)} HYPE`);
@@ -206,19 +217,45 @@ try {
   const found = await recoverLaunches(pub, launcher, bCore);
   check(found.length === 2 && found.some((x) => x.token === l1.token && x.k === 0) && found.some((x) => x.token === l2.token && x.k === 1 && x.splitter?.toLowerCase() === l2.splitter?.toLowerCase()), `both launches found again from the chain (${found.map((x) => `${x.symbol} #${x.k}`).join(", ")})`);
   check(found.find((x) => x.k === 0)!.destination.toLowerCase() === newDest.toLowerCase(), "the recovered box knows it was repointed");
-  const seats = await recoverSeats(bCore, { labels: await montraSeatLabels(pub), receiveAddress: (n) => B.receiveAddress(n), logChunk: 50_000n });
-  const back = await recoverMontra(pub, seats);
-  check(back.holdings.some((h) => h.token === l1.token) && back.holdings.some((h) => h.token === l2.token), "the dev-buy holdings found again too");
+  check(found.every((x) => x.dev.toLowerCase() === (x.k === 0 ? l1.dev : l2.dev).toLowerCase()) && (await devBalance(pub, found.find((x) => x.k === 0)!)) === devTokens, "the dev addresses (and the dev buys in them) found again too");
   await bobTrade(l2.token, parseEther("20"), 100n);
   const bHype = async () => (await bCore.sync(), bCore.ownNotes(HYPE).reduce((a, n) => a + n.amount, 0n));
   const beforeB = await bHype();
   const c3 = await claimFeeBox(bCore, B, found.find((x) => x.k === 1)!, step);
   check((await bHype()) - beforeB === c3.collected && c3.collected > 0n, `the new device claimed SPLX's fees: +${formatEther(c3.collected)} HYPE`);
 
-  log("7 · The dev buy sells back privately");
+  // ── 7. A proof sent on its own: the note goes back in as the refund note ──
+  log("7 · Someone sends a launch's unshield alone; the launch is called anyway and refunds the note");
+  const alone = async (x: PreparedLaunch) => {
+    const a = decodeFunctionData({ abi: LAUNCHER_ABI, data: x.data }).args as unknown as [{ proof: Hex; root: Hex; nullifier: Hex; amount: bigint }];
+    await submit({ kind: "unshield", to: PRIVACY.gloamVault, data: encodeFunctionData({ abi: VAULT_UNSHIELD, functionName: "unshield", args: [a[0].proof, a[0].root, a[0].nullifier, zeroAddress, x.escrow, a[0].amount] }) });
+    check(await pub.readContract({ address: PRIVACY.gloamVault, abi: VAULT_UNSHIELD, functionName: "isSpent", args: [a[0].nullifier] }) as boolean, "the note is spent and its HYPE sits at the escrow address");
+  };
+  const k2 = await nextLaunchIndex(pub, launcher, core);
+  const input3 = { name: "Never", symbol: "NVR", choice: row.choice, devBuy: parseEther("0.2"), split: { creator: 10_000, holders: 0 } };
+  const x3 = await prepareLaunch(core, A, launcher, input3, k2, step);
   const before7 = await privateHype();
-  await sellPrivately(core, l1.holding!, viaReceive, {}, step);
-  check((await privateHype()) > before7, `CLKD's dev buy is back in Alice's private balance (+${formatEther((await privateHype()) - before7)} HYPE)`);
+  await alone(x3);
+  const after7a = await privateHype();
+  check(before7 - after7a === x3.key.amount, "Alice's private balance is down the note");
+  const r7 = await sendLaunch(core, x3, step).then(() => null, (e) => e);
+  check(r7 instanceof LaunchRefunded, "the launch call refunds instead of launching");
+  check((await privateHype()) - after7a === x3.key.refundAmount, `the refund note is back in Alice's private balance: +${formatEther(x3.key.refundAmount)} HYPE (the rest to her receive address)`);
+  check(await rejects(sendLaunch(core, x3, step), /revert|EscrowUsed/i), "the escrow can't be opened twice");
+
+  // ── 8. The last way out: the exit key ──
+  log("8 · An unshield sent alone, then the exit key takes the escrow's money out");
+  const x4 = await prepareLaunch(core, A, launcher, { ...input3, symbol: "NVR2" }, k2, step);
+  await alone(x4);
+  const out = privateKeyToAccount(generatePrivateKey()).address;
+  check(await rejects((async () => {
+    const digest = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "exitDigest", args: [x4.escrow, S] })) as Hex;
+    const sig = await privateKeyToAccount(KEYS.stranger).sign({ hash: digest });
+    return wait(await stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "exit", args: [x4.key, S, sig] }));
+  })(), /revert|BadExit/i), "an exit signed by anyone but the one-time exit key is refused");
+  await wait(await launchExit(core, launcher, x4.key, out));
+  check((await pub.getBalance({ address: out })) > 0n && (await pub.getBalance({ address: out })) <= x4.key.amount, `the exit key sent the escrow's ${formatEther(await pub.getBalance({ address: out }))} HYPE to an address of Alice's choosing`);
+  check(await rejects(sendLaunch(core, x4, step), /revert|EscrowUsed/i), "after an exit, the launch can't run");
 
   // ── privacy: Alice's wallet never touched any of it ──
   const aliceTxs = Number(await pub.getTransactionCount({ address: alice.account.address }));

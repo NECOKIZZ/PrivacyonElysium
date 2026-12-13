@@ -10,8 +10,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createPublicClient, createWalletClient, formatEther, formatUnits, http, parseAbi, parseEther, toHex, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
-import { GloamPrivate, elysium, gloamProvers, type GloamCore } from "@cloakely/sdk";
-import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, type ReceiveRoute } from "../projects/eloscape/src/index.js";
+import { GloamPrivate, elysium, gloamProvers, type GloamCore, walletCoreSubmitter } from "@cloakely/sdk";
+import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, type ReceiveRoute, privacyUnlockConfig } from "../projects/eloscape/src/index.js";
 import { PANTHEON_POOL, collectUsdc } from "../projects/pantheon/src/index.js";
 import {
   ABI, DISCLOSURE, GAS_HYPE, MAX_TOP_UP, USDC, accountIdFrom, accountIdOf, accountLabel, aiIdentity, fundIdentity, hyperflowConfig, identityView, piecesOf, sweepBack, topUp,
@@ -59,9 +59,11 @@ const as = (a: Address) => createWalletClient({ chain, account: a, transport: T 
 const alice = wallet(KEYS.alice), relayer = wallet(KEYS.relayer);
 for (const a of [alice, relayer]) await setBalance(a.account.address, parseEther("500"));
 
+/** Sends a call too big for one transaction (a post-quantum spend) in parts through GloamProofStage, as Cloak's relay does. */
+const staged = walletCoreSubmitter(pub, relayer as never);
 /** Stand-in for Cloak's relay: sends the exact call it is given, from its own wallet. */
 async function submit(call: { kind: string; to: Address; data: Hex }): Promise<Hex> {
-  const hash = await relayer.sendTransaction({ to: call.to, data: call.data });
+  const hash = await staged(call as never);
   const r = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
   if (r.status !== "success") throw new Error(`relayed ${call.kind} reverted (${hash})`);
   return hash;
@@ -82,9 +84,7 @@ try {
   let saved: unknown[] = [];
   const A = await GloamPrivate.unlock(alice, {
     publicClient: pub, chainId: ELYSIUM_MAINNET,
-    gloamVault: { pool: PRIVACY.gloamVault, poolBlock: PRIVACY.gloamVaultBlock },
-    payMemo: PRIVACY.memoBoard, whype: PRIVACY.whype, bids: PRIVACY.bids, receive: PRIVACY.receive,
-    provers: gloamProvers(), submit, logChunk: 50_000n,
+    ...privacyUnlockConfig(), submit, logChunk: 50_000n,
     records: { load: () => saved as never, save: (x: unknown[]) => (saved = x) },
   } as never);
   const core = A.cores[0] as GloamCore;

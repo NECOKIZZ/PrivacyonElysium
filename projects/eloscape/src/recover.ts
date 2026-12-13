@@ -15,7 +15,7 @@
 import { getAddress, pad, type Address, type Hex, type PublicClient } from "viem";
 import { CLOAK_GLOAM_BIDS_ABI, type GloamBidKey, type GloamCore } from "@cloakely/sdk";
 import { privateKeyToAccount } from "viem/accounts";
-import { HYPE, PRIVACY } from "./config.js";
+import { HYPE, LEGACY_PRIVACY, PRIVACY } from "./config.js";
 import { arrivedOf, exitFeeBps, type Seat, type Status } from "./seat.js";
 
 /** How long a seat can live, in days: a week, a month, 3 and 6 months, a year, two years. */
@@ -55,8 +55,16 @@ const BIDS = CLOAK_GLOAM_BIDS_ABI as any;
  */
 export async function recoverSeats(
   core: GloamCore,
-  p: { labels: Address[]; receiveAddress: (n: number) => Promise<Address>; logChunk?: bigint; onStatus?: Status },
+  p: {
+    labels: Address[];
+    receiveAddress: (n: number) => Promise<Address>;
+    logChunk?: bigint;
+    onStatus?: Status;
+    /** Which vault and escrow `core` is for: Gloam's post-quantum vault and CloakBids by default, LEGACY_PRIVACY for old seats. */
+    vault?: { gloamVault: Address; gloamVaultBlock: bigint; bids: Address };
+  },
 ): Promise<FoundSeat[]> {
+  const v = p.vault ?? PRIVACY;
   const pub = core.config.publicClient as PublicClient;
   const say = p.onStatus ?? (() => {});
   say("Looking for your seats on chain");
@@ -72,11 +80,11 @@ export async function recoverSeats(
   const ids = [...byNullifier.keys()] as Hex[];
   for (let i = 0; i < ids.length; i += 40) {
     const some = ids.slice(i, i + 40);
-    for (let from = PRIVACY.gloamVaultBlock; from <= head; from += chunk) {
+    for (let from = v.gloamVaultBlock; from <= head; from += chunk) {
       const to = from + chunk - 1n > head ? head : from + chunk - 1n;
       const logs = await pub.request({
         method: "eth_getLogs",
-        params: [{ address: PRIVACY.gloamVault, topics: [UNSHIELD_TOPIC, some], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
+        params: [{ address: v.gloamVault, topics: [UNSHIELD_TOPIC, some], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
       } as never) as { topics: Hex[]; blockNumber: Hex }[];
       for (const l of logs) hits.push({ nullifier: l.topics[1], to: getAddress(`0x${l.topics[3].slice(26)}`), block: BigInt(l.blockNumber) });
     }
@@ -88,7 +96,7 @@ export async function recoverSeats(
   const times = new Map<bigint, bigint>();
   await Promise.all(blocks.map(async (b) => times.set(b, (await pub.getBlock({ blockNumber: b })).timestamp)));
 
-  const feeBps = await exitFeeBps(pub);
+  const feeBps = await exitFeeBps(pub, v.gloamVault);
   const found: FoundSeat[] = [];
   for (const h of hits) {
     const note = byNullifier.get(h.nullifier.toLowerCase())!;
@@ -100,14 +108,14 @@ export async function recoverSeats(
       for (const days of SEAT_DAYS)
         for (const d of [day - DAY, day, day + DAY]) keys.push({ nullifier: h.nullifier, amount: note.amount, auction: label, ownerKey, fallbackTo, exitAfter: d + BigInt(days) * DAY });
     const accounts = (await pub.multicall({
-      contracts: keys.map((k) => ({ address: PRIVACY.bids, abi: BIDS, functionName: "accountFor", args: [k] })),
+      contracts: keys.map((k) => ({ address: v.bids, abi: BIDS, functionName: "accountFor", args: [k] })),
       allowFailure: true,
     })) as { result?: Address }[];
     const i = accounts.findIndex((a) => a.result?.toLowerCase() === h.to.toLowerCase());
     if (i < 0) continue; // a note spent some other way, or a seat from before this scheme
     const key = keys[i];
     found.push({
-      bids: PRIVACY.bids,
+      bids: v.bids,
       key,
       account: h.to,
       tick: 0,
@@ -123,6 +131,21 @@ export async function recoverSeats(
   }
   say(found.length ? `Found ${found.length} seat${found.length === 1 ? "" : "s"} on chain` : "");
   return found;
+}
+
+/**
+ * recoverSeats on every vault the account has: Gloam's post-quantum vault, then the old one (seats opened before the
+ * switch on Cloak's old escrow, which keep working there). `legacyCore` is the SDK's `priv.legacy[0]?.core`.
+ */
+export async function recoverAllSeats(
+  core: GloamCore,
+  legacyCore: GloamCore | undefined,
+  p: { labels: Address[]; receiveAddress: (n: number) => Promise<Address>; logChunk?: bigint; onStatus?: Status },
+): Promise<FoundSeat[]> {
+  const found = await recoverSeats(core, p);
+  if (!legacyCore) return found;
+  const old = await recoverSeats(legacyCore, { ...p, vault: LEGACY_PRIVACY }).catch(() => [] as FoundSeat[]);
+  return [...found, ...old];
 }
 
 /** Days left before anyone may push what's left in a seat to its fallback (negative once it has passed). */

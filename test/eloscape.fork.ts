@@ -6,15 +6,17 @@
  * The fork runs 1-second blocks, and a loop here plays Eloscape's randomness oracle: it settles each round when it
  * closes (on mainnet a drand beacon does), choosing the winning block so the test can force a win.
  *
- *   npm run test:fork           (needs anvil on PATH, and network access to the Elysium RPC and jsDelivr)
+ *   npm run test:fork           (anvil on PATH, or the Hardhat node this repo installs; network access to the Elysium RPC and jsDelivr)
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { createPublicClient, createWalletClient, encodeFunctionData, formatEther, http, parseAbiItem, parseEther, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
-import { GloamPrivate, elysium, gloamProvers, type GloamCore } from "@cloakely/sdk";
+import { GloamPrivate, elysium, gloamProvers, type GloamCore, walletCoreSubmitter } from "@cloakely/sdk";
 import {
   ELOSCAPE, ELYSIUM_MAINNET, ELYSIUM_RPC, GAME_ABI, HYPE, PRIVACY,
   autoFixedCall, collect, deployCall, liveRound, openSeat, owed, playValue, sealAndSend, seatCall, splitSizes, type Seat,
+  privacyUnlockConfig,
 } from "../projects/eloscape/src/index.js";
 
 const PORT = 8590;
@@ -39,10 +41,15 @@ async function rpc(method: string, params: unknown[] = []) {
 }
 
 // ── fork ────────────────────────────────────────────────────────────────────
-const anvil = spawn("anvil", ["--fork-url", process.env.FORK_URL ?? ELYSIUM_RPC, "--chain-id", String(ELYSIUM_MAINNET), "--port", String(PORT), "--block-time", "1", "--silent"], { stdio: "ignore" });
+const ROOT = join(import.meta.dirname, "..");
+const useAnvil = spawnSync("anvil", ["--version"]).status === 0;
+const anvil = useAnvil
+  ? spawn("anvil", ["--fork-url", process.env.FORK_URL ?? ELYSIUM_RPC, "--chain-id", String(ELYSIUM_MAINNET), "--port", String(PORT), "--block-time", "1", "--silent"], { stdio: "ignore" })
+  : spawn(join(ROOT, "node_modules", ".bin", "hardhat"), ["--config", join(ROOT, "test", "hardhat.fork.config.ts"), "node", "--port", String(PORT)], { cwd: ROOT, stdio: "ignore", env: { ...process.env, FORK_URL: process.env.FORK_URL ?? ELYSIUM_RPC } });
+const NS = useAnvil ? "anvil" : "hardhat";
 process.on("exit", () => anvil.kill());
 for (let i = 0; ; i++) {
-  try { await rpc("eth_chainId"); break; } catch { if (i > 300) throw new Error("anvil did not start"); await sleep(100); }
+  try { await rpc("eth_chainId"); break; } catch { if (i > 600) throw new Error("the fork did not start"); await sleep(100); }
 }
 const chain = { ...elysium, rpcUrls: { default: { http: [RPC] } } };
 const T = http(RPC, { timeout: 300_000, retryCount: 3 });
@@ -50,10 +57,12 @@ const pub = createPublicClient({ chain, transport: T, pollingInterval: 250 }) as
 const alice = createWalletClient({ chain, account: privateKeyToAccount(KEYS.alice), transport: T });
 const relayer = createWalletClient({ chain, account: privateKeyToAccount(KEYS.relayer), transport: T });
 
+/** Sends a call too big for one transaction (a post-quantum spend) in parts through GloamProofStage, as Cloak's relay does. */
+const staged = walletCoreSubmitter(pub, relayer as never);
 /** Stand-in for Cloak's relay: sends the exact call it is given, from its own wallet. */
 const sent: Hex[] = [];
 async function submit(call: { kind: string; to: Address; data: Hex }): Promise<Hex> {
-  const hash = await relayer.sendTransaction({ to: call.to, data: call.data });
+  const hash = await staged(call as never);
   const r = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
   if (r.status !== "success") throw new Error(`relayed ${call.kind} reverted (${hash})`);
   sent.push(hash);
@@ -64,8 +73,10 @@ async function submit(call: { kind: string; to: Address; data: Hex }): Promise<H
 let forcedBlock: number | null = null;
 let settledRounds = 0;
 let stopOracle = false;
-await rpc("anvil_impersonateAccount", [ELOSCAPE.randomnessOracle]);
-await rpc("anvil_setBalance", [ELOSCAPE.randomnessOracle, "0x3635c9adc5dea00000"]);
+if (!useAnvil) { await rpc("evm_setAutomine", [false]); await rpc("evm_setIntervalMining", [1000]); } // a block a second and no other, as anvil --block-time 1
+for (const a of [alice, relayer]) await rpc(`${NS}_setBalance`, [a.account.address, "0x1b1ae4d6e2ef500000"]); // 500 HYPE
+await rpc(`${NS}_impersonateAccount`, [ELOSCAPE.randomnessOracle]);
+await rpc(`${NS}_setBalance`, [ELOSCAPE.randomnessOracle, "0x3635c9adc5dea00000"]);
 const oracleLoop = (async () => {
   while (!stopOracle) {
     try {
@@ -110,12 +121,7 @@ try {
   const A = await GloamPrivate.unlock(alice, {
     publicClient: pub,
     chainId: ELYSIUM_MAINNET,
-    gloamVault: { pool: PRIVACY.gloamVault, poolBlock: PRIVACY.gloamVaultBlock },
-    payMemo: PRIVACY.memoBoard,
-    whype: PRIVACY.whype,
-    bids: PRIVACY.bids,
-    receive: PRIVACY.receive,
-    provers: gloamProvers(),
+    ...privacyUnlockConfig(),
     submit,
     logChunk: 50_000n,
     records: { load: () => saved as never, save: (x: unknown[]) => (saved = x) },
@@ -194,7 +200,8 @@ try {
   const seats: Seat[] = [];
   const used = new Set<bigint>();
   for (const p of pieces) seats.push(await openSeat(core, { amount: p, fallbackTo: await fallbackTo(), exitAfter, exclude: used }, (s) => log("   ", s)));
-  const split = await sealAndSend(core, seats, [20], { jitterSeconds: 3 }, (s) => log("   ", s));
+  // Hardhat's fork answers slower than anvil's, so each relayed send takes longer to land: start the pieces earlier there
+  const split = await sealAndSend(core, seats, [20], { jitterSeconds: 3, leadSeconds: useAnvil ? undefined : 12 }, (s) => log("   ", s));
   const distinct = new Set(seats.map((s) => s.account.toLowerCase()));
   check(distinct.size === pieces.length, `${pieces.length} separate seats played round ${split.roundId}`);
   const evs = await pub.getLogs({ address: ELOSCAPE.game, event: parseAbiItem("event Deployed(uint64 indexed roundId, address indexed user, uint256 amountPerBlock, uint256 blockMask, uint256 totalAmount)"), args: { roundId: split.roundId }, fromBlock: (await pub.getBlockNumber()) - 200n });
@@ -215,6 +222,15 @@ try {
 } catch (e) {
   failures++;
   console.error(e);
+  // where the chain was when it failed, and what a reverted relay call ran into
+  const r = await liveRound(pub).catch(() => null);
+  console.error(`chain time ${(await pub.getBlock()).timestamp}; round ${r?.id} ${r?.startTime}..${r?.endTime}`);
+  const h = String((e as Error).message).match(/0x[0-9a-f]{64}/)?.[0];
+  if (h) {
+    const t = await pub.getTransactionReceipt({ hash: h as Hex }).catch(() => null);
+    const b = t ? await pub.getBlock({ blockNumber: t.blockNumber }) : null;
+    console.error(`failed tx in block ${t?.blockNumber} at ${b?.timestamp}`);
+  }
 } finally {
   stopOracle = true;
   await oracleLoop.catch(() => {});

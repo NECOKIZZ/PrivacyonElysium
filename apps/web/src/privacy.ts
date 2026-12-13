@@ -4,7 +4,7 @@
  */
 import { GloamPrivate, fromJson, gloamProvers as sdkProvers, gloamRelaySubmitter, toJson, type GloamCore, type GloamCoreConfig } from "@cloakely/sdk";
 import type { WalletClient } from "viem";
-import { HYPE, PRIVACY, fallbackIndex, type Seat } from "@privacy-for-elysium/eloscape";
+import { HYPE, PRIVACY, fallbackIndex, privacyUnlockConfig, type Seat } from "@privacy-for-elysium/eloscape";
 import { CHAIN, RELAY_URL, publicClient } from "./wallet";
 
 let provers: GloamCoreConfig["provers"] | null = null;
@@ -39,12 +39,7 @@ export async function unlockPrivate(wallet: WalletClient): Promise<Private> {
   const priv = await GloamPrivate.unlock(wallet, {
     publicClient,
     chainId: CHAIN.id,
-    gloamVault: { pool: PRIVACY.gloamVault, poolBlock: PRIVACY.gloamVaultBlock },
-    payMemo: PRIVACY.memoBoard,
-    whype: PRIVACY.whype,
-    bids: PRIVACY.bids,
-    receive: PRIVACY.receive,
-    provers: gloamProvers(),
+    ...privacyUnlockConfig(),
     submit: gloamRelaySubmitter(RELAY_URL),
     logChunk: 5_000_000n, // the public RPC takes the whole range: a first sync in ~3 s, not ~60
     pendingStore: (vault) => store(`pfe.notes.v1.${CHAIN.id}.${who}.${vault.toLowerCase()}`),
