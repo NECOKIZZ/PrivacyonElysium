@@ -291,7 +291,7 @@ export function MontraPage() {
           logo: logoUri,
           description: description.trim(),
           socials: { website: website.trim(), twitter: twitter.trim(), telegram: telegram.trim(), discord: discord.trim() },
-          configId: row!.id,
+          choice: row!.choice,
           devBuy: devNet,
           supply,
           split: { creator: creatorBps, holders: holdersPct * 100, builder: builderBps ? { to: BUILDER_FEE_TO!, bps: builderBps } : undefined },

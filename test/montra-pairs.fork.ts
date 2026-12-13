@@ -87,7 +87,7 @@ try {
   const step = (s: string) => log("   ", s);
 
   log("1 · A KNTQ-paired launch, no first buy, 10 billion supply");
-  const k = await launchFromMine(core, { name: "Kinetiq Pair Test", symbol: "KPT", configId: kntq.id, devBuy: 0n, supply: 10_000_000_000n, split: { creator: 10_000, holders: 0 } }, plan, step);
+  const k = await launchFromMine(core, { name: "Kinetiq Pair Test", symbol: "KPT", choice: kntq.choice, devBuy: 0n, supply: 10_000_000_000n, split: { creator: 10_000, holders: 0 } }, plan, step);
   const ki = await tokenInfo(pub, k.token);
   check(ki.quote.toLowerCase() === kntq.quote.toLowerCase(), `KPT pairs with KNTQ (${ki.quote.slice(0, 10)}…)`);
   check(near(await pub.readContract({ address: k.token, abi: TOKEN, functionName: "totalSupply" }), 10_000_000_000n * 10n ** 18n), "KPT's supply is 10 billion, as chosen");
@@ -98,9 +98,9 @@ try {
 
   log("2 · A MONTRA-paired launch with no first buy; a first buy in MONTRA is refused before any money moves");
   let refusedBuy = "";
-  await launchFromMine(core, { name: "x", symbol: "X", configId: montra.id, devBuy: parseEther("0.2"), split: { creator: 10_000, holders: 0 } }, plan, step).catch((e) => (refusedBuy = (e as Error).message));
+  await launchFromMine(core, { name: "x", symbol: "X", choice: montra.choice, devBuy: parseEther("0.2"), split: { creator: 10_000, holders: 0 } }, plan, step).catch((e) => (refusedBuy = (e as Error).message));
   check(/launch without one/.test(refusedBuy), `refused: "${refusedBuy}"`);
-  const m = await launchFromMine(core, { name: "Montra Pair Test", symbol: "MPT", configId: montra.id, devBuy: 0n, supply: 1_000_000_000_000n, split: { creator: 5_000, holders: 5_000 } }, plan, step);
+  const m = await launchFromMine(core, { name: "Montra Pair Test", symbol: "MPT", choice: montra.choice, devBuy: 0n, supply: 1_000_000_000_000n, split: { creator: 5_000, holders: 5_000 } }, plan, step);
   const mi = await tokenInfo(pub, m.token);
   check(mi.quote.toLowerCase() === montra.quote.toLowerCase(), `MPT pairs with MONTRA (${mi.quote.slice(0, 10)}…)`);
   check(near(await pub.readContract({ address: m.token, abi: TOKEN, functionName: "totalSupply" }), 10n ** 12n * 10n ** 18n), "MPT's supply is one trillion, as chosen");
@@ -108,7 +108,7 @@ try {
 
   log("3 · A HYPE-paired launch with a first buy, then a private buy and sale of it");
   const hypeRow = rows.find((r) => r.quoteSymbol === "HYPE" && r.totalFeePips === 30_000 && r.earlyBuyFeeWindow === 0)!;
-  const t = await launchFromMine(core, { name: "Hype Pair Test", symbol: "HPT", configId: hypeRow.id, devBuy: parseEther("0.2"), supply: 100_000_000_000n, split: { creator: 10_000, holders: 0 } }, plan, step);
+  const t = await launchFromMine(core, { name: "Hype Pair Test", symbol: "HPT", choice: hypeRow.choice, devBuy: parseEther("0.2"), supply: 100_000_000_000n, split: { creator: 10_000, holders: 0 } }, plan, step);
   check((await holdingView(pub, { seat: t.seat, token: t.token })).balance > 0n && near(await pub.readContract({ address: t.token, abi: TOKEN, functionName: "totalSupply" }), 10n ** 11n * 10n ** 18n), "HPT: 3% fee row, 100 billion supply, and the mine holds its first buy");
   const before = await privateHype();
   const h = await buyPrivately(core, t.token, parseEther("0.3"), plan, {}, step);

@@ -3,9 +3,10 @@
  * factory, hook, router, lens and splitters (read from its registry), Gloam's real shielded vault and Cloak's real
  * escrow (CloakGloamBids), with real zero-knowledge proofs. Nothing is deployed.
  *
- *   npm run test:montra       (needs anvil on PATH, and network access to the Elysium RPC and jsDelivr)
+ *   npm run test:montra       (anvil on PATH or the Hardhat node this repo installs; and network access to the Elysium RPC and jsDelivr)
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { createPublicClient, createWalletClient, encodeFunctionData, formatEther, http, parseEther, toHex, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { GloamPrivate, elysium, gloamProvers, type GloamCore } from "@cloakely/sdk";
@@ -34,17 +35,22 @@ async function rpc(method: string, params: unknown[] = []) {
 }
 
 // ── fork ────────────────────────────────────────────────────────────────────
-const anvil = spawn("anvil", ["--fork-url", process.env.FORK_URL ?? ELYSIUM_RPC, "--chain-id", String(ELYSIUM_MAINNET), "--port", String(PORT), "--block-time", "1", "--silent", "--fork-header", "User-Agent: curl/8.5.0"], { stdio: "ignore" });
+const ROOT = join(import.meta.dirname, "..");
+const useAnvil = spawnSync("anvil", ["--version"]).status === 0;
+const anvil = useAnvil
+  ? spawn("anvil", ["--fork-url", process.env.FORK_URL ?? ELYSIUM_RPC, "--chain-id", String(ELYSIUM_MAINNET), "--port", String(PORT), "--block-time", "1", "--silent", "--fork-header", "User-Agent: curl/8.5.0"], { stdio: "ignore" })
+  : spawn(join(ROOT, "node_modules", ".bin", "hardhat"), ["--config", join(ROOT, "test", "hardhat.fork.config.ts"), "node", "--port", String(PORT)], { cwd: ROOT, stdio: "ignore", env: { ...process.env, FORK_URL: process.env.FORK_URL ?? ELYSIUM_RPC } });
 process.on("exit", () => anvil.kill());
 for (let i = 0; ; i++) {
-  try { await rpc("eth_chainId"); break; } catch { if (i > 300) throw new Error("anvil did not start"); await sleep(100); }
+  try { await rpc("eth_chainId"); break; } catch { if (i > 600) throw new Error("the fork did not start"); await sleep(100); }
 }
+const NS = useAnvil ? "anvil" : "hardhat";
 const chain = { ...elysium, rpcUrls: { default: { http: [RPC] } } };
 const T = http(RPC, { timeout: 300_000, retryCount: 3 });
 const pub = createPublicClient({ chain, transport: T, pollingInterval: 250 }) as PublicClient;
 const wallet = (k: Hex) => createWalletClient({ chain, account: privateKeyToAccount(k), transport: T });
 const alice = wallet(KEYS.alice), bob = wallet(KEYS.bob), relayer = wallet(KEYS.relayer);
-for (const a of [alice, bob, relayer]) await rpc("anvil_setBalance", [a.account.address, toHex(parseEther("500"))]);
+for (const a of [alice, bob, relayer]) await rpc(`${NS}_setBalance`, [a.account.address, toHex(parseEther("500"))]);
 
 /** Stand-in for Cloak's relay: sends the exact call it is given, from its own wallet. */
 const sent: Hex[] = [];
@@ -98,7 +104,7 @@ try {
   // ── 1. A private launch: the mine is the creator and takes all the creator fees ──
   log("1 · Alice launches PRIV from a mine funded in pieces 0.2 + 0.2 + 0.1 (dev buy 0.5 HYPE)");
   const launchFee = (await pub.readContract({ address: addrs.factory, abi: ABI.factory, functionName: "launchFee" })) as bigint;
-  const m1: Mine = await launchFromMine(core, { name: "Private Test", symbol: "PRIV", configId: row.id, devBuy: parseEther("0.5") - launchFee, split: { creator: 10_000, holders: 0 }, pieces: [parseEther("0.2"), parseEther("0.2"), parseEther("0.1")], days: 730 }, plan, step);
+  const m1: Mine = await launchFromMine(core, { name: "Private Test", symbol: "PRIV", choice: row.choice, devBuy: parseEther("0.5") - launchFee, split: { creator: 10_000, holders: 0 }, pieces: [parseEther("0.2"), parseEther("0.2"), parseEther("0.1")], days: 730 }, plan, step);
   check(seatDaysLeft(m1.seat) >= 728 && seatDaysLeft(m1.seat) <= 730, `the mine lasts two years, as chosen (${seatDaysLeft(m1.seat)} days left)`);
   const info1 = await tokenInfo(pub, m1.token);
   const creator1 = (await pub.readContract({ address: m1.token, abi: ABI.token, functionName: "creator" })) as Address;
@@ -123,7 +129,7 @@ try {
 
   // ── 2. A split: mine 60%, holders 30%, our builder slot 10% ────────────
   log("2 · Alice launches SPLT: creator 60% to the mine, 30% to holders, 10% to our builder slot");
-  const m2 = await launchFromMine(core, { name: "Split Test", symbol: "SPLT", configId: row.id, devBuy: parseEther("0.3") - launchFee, split: { creator: 6_000, holders: 3_000, builder: { to: BUILDER_FEE_TO, bps: 1_000 } } }, plan, step);
+  const m2 = await launchFromMine(core, { name: "Split Test", symbol: "SPLT", choice: row.choice, devBuy: parseEther("0.3") - launchFee, split: { creator: 6_000, holders: 3_000, builder: { to: BUILDER_FEE_TO, bps: 1_000 } } }, plan, step);
   check(!!m2.splitter && m2.recipient.toLowerCase() === m2.splitter.toLowerCase(), `a FeeSplitter ${m2.splitter?.slice(0, 10)}… receives SPLT's creator fees`);
   const [rec, shares] = await Promise.all([
     pub.readContract({ address: m2.splitter!, abi: ABI.splitter, functionName: "recipients" }) as Promise<Address[]>,

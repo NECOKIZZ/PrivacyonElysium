@@ -17,10 +17,12 @@
  * Contracts and ABIs are Montra's own (montramarkets.xyz/docs/abis.json, build in abis.json): every address is read
  * from Montra's registry, as Montra's docs ask. Checked on a fork of Elysium mainnet (test/montra.fork.ts).
  */
-import { decodeEventLog, encodeFunctionData, parseAbi, stringToHex, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient } from "viem";
+import { decodeEventLog, encodeAbiParameters, encodeFunctionData, getAddress, keccak256, parseAbi, stringToHex, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient } from "viem";
 import type { GloamCore } from "@cloakely/sdk";
 import { HYPE, PRIVACY, exitAfterFor, grossFor, openSeat, seatCall, returnSeat, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status } from "@privacy-for-elysium/eloscape";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import abis from "./abis.json";
+import launcherBuild from "./launcher.json";
 
 const C = abis.contracts as unknown as Record<string, Abi>;
 export const ABI = {
@@ -31,6 +33,7 @@ export const ABI = {
   lens: C.LaunchLens,
   router: C.LaunchRouter,
   splitter: C.FeeSplitter,
+  terms: C.LaunchTerms,
 };
 
 /** Montra's registry on Elysium mainnet: the one address an integration hard-codes (Montra's docs, Contracts). */
@@ -88,7 +91,27 @@ export function montraAddresses(pub: PublicClient, registry: Address = MONTRA_RE
   return cache.get(k)!;
 }
 
+/**
+ * The terms a launch picks from Montra's terms book (launchWith's Choice): the pairing, and a fee tier, an anti-snipe
+ * window and a shape by the book's ids, with the opening the launch expects and how far it may move (Montra's docs,
+ * Moving to launchWith). Launching by a config row's id stopped on 12 Dec 2026.
+ */
+export interface LaunchChoice {
+  quote: Address;
+  epoch: number;
+  shape: number;
+  tier: number;
+  window: number;
+  openTick: number;
+  slackTicks: number;
+  ext: Hex;
+}
+
+/** What Montra's own site sends: about 2% of movement in the opening before the launch reverts OpeningMoved. */
+export const OPENING_SLACK = 200;
+
 export interface LaunchRow {
+  /** The term key Montra logs as TokenLaunched's configId: TERM_BASE | epoch << 24 | shape << 16 | tier << 8 | window. */
   id: bigint;
   /** What the token pairs with: HYPE (address zero), MONTRA, KNTQ, or a stock or index token. */
   quote: Address;
@@ -98,32 +121,72 @@ export interface LaunchRow {
   totalFeePips: number;
   earlyBuyFeeWindow: number;
   moduleSetId: bigint;
+  /** What launchWith takes for these terms (the opening as read now). */
+  choice: LaunchChoice;
 }
 
-/** The factory's menu: every row that launches now, with every pairing Montra offers. */
+const TERM_BASE = 1n << 40n;
+const LINE_ACTIVE = 1;
+
+/** The terms book's menu: every pairing open now, each fee tier and anti-snipe window it offers, read from the chain. */
 export async function launchRows(pub: PublicClient): Promise<LaunchRow[]> {
   const { factory } = await montraAddresses(pub);
-  const n = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "configCount" })) as bigint;
-  // in small multicalls: the whole menu in one is too big an answer for the public RPC
-  const rows: Record<string, unknown>[] = [];
-  for (let i = 0; i < Number(n); i += 6) {
-    const ids = Array.from({ length: Math.min(6, Number(n) - i) }, (_, k) => BigInt(i + k));
-    const got = await pub.multicall({ contracts: ids.map((id) => ({ address: factory, abi: ABI.factory, functionName: "getConfig", args: [id] }) as const), allowFailure: false });
-    rows.push(...(got as unknown as Record<string, unknown>[]));
-  }
-  const live = rows
-    .map((r, i) => ({ id: BigInt(i), quote: r.quote as Address, totalFeePips: Number(r.totalFeePips), earlyBuyFeeWindow: Number(r.earlyBuyFeeWindow), moduleSetId: r.moduleSetId as bigint, enabled: r.enabled as boolean }))
-    .filter((r) => r.enabled);
-  const quotes = [...new Set(live.map((r) => r.quote.toLowerCase()))].filter((q) => q !== HYPE) as Address[];
+  const book = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "terms" })) as Address;
+  const [epoch, count] = (await Promise.all([
+    pub.readContract({ address: book, abi: ABI.terms, functionName: "EPOCH" }),
+    pub.readContract({ address: book, abi: ABI.terms, functionName: "quoteCount" }),
+  ])) as [number, bigint];
+  const [assets, lines] = (await pub.readContract({ address: book, abi: ABI.terms, functionName: "quotes", args: [0n, count] })) as [Address[], { status: number }[]];
+  const open = assets.filter((_, i) => lines[i].status === LINE_ACTIVE);
+  const menus = await pub.multicall({ contracts: open.map((a) => ({ address: book, abi: ABI.terms, functionName: "menuOf", args: [a] }) as const), allowFailure: true });
+  const quotes = open.filter((q) => q.toLowerCase() !== HYPE) as Address[];
   const meta = new Map<string, { symbol: string; decimals: number }>([[HYPE, { symbol: "HYPE", decimals: 18 }]]);
   if (quotes.length) {
     const got = await pub.multicall({
       contracts: quotes.flatMap((q) => [{ address: q, abi: ERC20_META, functionName: "symbol" }, { address: q, abi: ERC20_META, functionName: "decimals" }] as const),
       allowFailure: true,
     });
-    quotes.forEach((q, i) => meta.set(q, { symbol: String(got[2 * i].result ?? "?"), decimals: Number(got[2 * i + 1].result ?? 18) }));
+    quotes.forEach((q, i) => meta.set(q.toLowerCase(), { symbol: String(got[2 * i].result ?? "?"), decimals: Number(got[2 * i + 1].result ?? 18) }));
   }
-  return live.map(({ enabled: _, ...r }) => ({ ...r, quoteSymbol: meta.get(r.quote.toLowerCase())!.symbol, quoteDecimals: meta.get(r.quote.toLowerCase())!.decimals }));
+  type Menu = [
+    { openTick: number },
+    { shapeId: number; exists: boolean },
+    { moduleSetId: number },
+    { totalFeePips: number }[],
+    readonly number[],
+    { length: number }[],
+    readonly number[],
+    boolean,
+  ];
+  const rows: LaunchRow[] = [];
+  open.forEach((quote, i) => {
+    const r = menus[i];
+    if (r.status !== "success") return;
+    const [line, menu, shape, tiers, tierIds, windows, windowIds, plain] = r.result as unknown as Menu;
+    if (!menu.exists) return;
+    const ws: { id: number; length: number }[] = windowIds.map((id, j) => ({ id, length: windows[j].length }));
+    if (plain && !ws.some((w) => w.id === 0)) ws.unshift({ id: 0, length: 0 });
+    const m = meta.get(quote.toLowerCase()) ?? { symbol: "?", decimals: 18 };
+    tierIds.forEach((tier, j) => {
+      for (const w of ws) {
+        const choice: LaunchChoice = { quote, epoch, shape: menu.shapeId, tier, window: w.id, openTick: line.openTick, slackTicks: OPENING_SLACK, ext: `0x${"0".repeat(64)}` };
+        rows.push({
+          id: TERM_BASE | (BigInt(epoch) << 24n) | (BigInt(menu.shapeId) << 16n) | (BigInt(tier) << 8n) | BigInt(w.id),
+          quote, quoteSymbol: m.symbol, quoteDecimals: m.decimals,
+          totalFeePips: tiers[j].totalFeePips, earlyBuyFeeWindow: w.length, moduleSetId: BigInt(shape.moduleSetId), choice,
+        });
+      }
+    });
+  });
+  return rows;
+}
+
+/** The choice with the pairing's opening as it is now (it moves; a launch refuses an opening more than the slack away). */
+export async function freshChoice(pub: PublicClient, c: LaunchChoice): Promise<LaunchChoice> {
+  const { factory } = await montraAddresses(pub);
+  const book = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "terms" })) as Address;
+  const line = (await pub.readContract({ address: book, abi: ABI.terms, functionName: "quote", args: [c.quote] })) as { openTick: number };
+  return { ...c, openTick: line.openTick };
 }
 const ERC20_META = parseAbi(["function symbol() view returns (string)", "function decimals() view returns (uint8)"]);
 const ERC20_MOVE = parseAbi(["function approve(address spender, uint256 amount) returns (bool)", "function balanceOf(address) view returns (uint256)"]);
@@ -296,7 +359,8 @@ export interface LaunchInput {
   logo?: string;
   description?: string;
   socials?: { telegram?: string; twitter?: string; discord?: string; website?: string };
-  configId: bigint;
+  /** The terms, from launchRows (a row's `choice`). */
+  choice: LaunchChoice;
   /** HYPE the mine spends on the first buy (0 for none). For a MONTRA pairing it's swapped to MONTRA first. */
   devBuy: bigint;
   /** Total supply in whole coins (Montra's default, one billion, when left out). */
@@ -336,33 +400,31 @@ export function feeRoute(mine: Address, s: LaunchInput["split"]): { recipients: 
   return { recipients: parts.map(([a]) => a), shares: parts.map(([, b]) => b) };
 }
 
+/** The factory's LaunchParams for a launch whose fee route is `route`. */
+export function launchParams(route: { recipients: Address[]; shares: number[] }, p: LaunchInput, salt: Hex, firstBuy: bigint = p.devBuy) {
+  return {
+    name: p.name,
+    symbol: p.symbol,
+    metadataURI: p.metadataURI ?? "",
+    profile: {
+      logo: p.logo ?? "",
+      description: p.description ?? "",
+      socials: { telegram: p.socials?.telegram ?? "", twitter: p.socials?.twitter ?? "", discord: p.socials?.discord ?? "", website: p.socials?.website ?? "", extra: "" },
+    },
+    configId: 0n,
+    supply: p.supply ? p.supply * 10n ** 18n : 0n,
+    salt,
+    feeRecipients: route.recipients,
+    feeShares: route.shares,
+    firstBuyAmount: firstBuy,
+    firstBuyMinOut: 0n,
+    permit: { deadline: 0n, v: 0, r: `0x${"0".repeat(64)}` as Hex, s: `0x${"0".repeat(64)}` as Hex },
+  };
+}
+
 /** The factory's launch calldata, with our builder code appended. */
 export function launchCalldata(mine: Address, p: LaunchInput, salt: Hex, code: string = BUILDER_CODE, firstBuy: bigint = p.devBuy): Hex {
-  const route = feeRoute(mine, p.split);
-  const data = encodeFunctionData({
-    abi: ABI.factory,
-    functionName: "launch",
-    args: [
-      {
-        name: p.name,
-        symbol: p.symbol,
-        metadataURI: p.metadataURI ?? "",
-        profile: {
-          logo: p.logo ?? "",
-          description: p.description ?? "",
-          socials: { telegram: p.socials?.telegram ?? "", twitter: p.socials?.twitter ?? "", discord: p.socials?.discord ?? "", website: p.socials?.website ?? "", extra: "" },
-        },
-        configId: p.configId,
-        supply: p.supply ? p.supply * 10n ** 18n : 0n,
-        salt,
-        feeRecipients: route.recipients,
-        feeShares: route.shares,
-        firstBuyAmount: firstBuy,
-        firstBuyMinOut: 0n,
-        permit: { deadline: 0n, v: 0, r: `0x${"0".repeat(64)}`, s: `0x${"0".repeat(64)}` },
-      },
-    ],
-  });
+  const data = encodeFunctionData({ abi: ABI.factory, functionName: "launchWith", args: [launchParams(feeRoute(mine, p.split), p, salt, firstBuy), p.choice] });
   return (data + builderSuffix(code).slice(2)) as Hex;
 }
 
@@ -379,7 +441,8 @@ export async function launchFromMine(core: GloamCore, p: LaunchInput, plan: Seat
   // HYPE that stays in the mine and comes back with its first claim
   const fund = value > 0n ? value : MINE_FLOAT;
   if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
-  const row = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "getConfig", args: [p.configId] })) as { quote: Address };
+  p = { ...p, choice: await freshChoice(pub, p.choice) };
+  const row = { quote: p.choice.quote };
   const native = row.quote.toLowerCase() === HYPE;
   // a first buy in another pairing is paid in that token: the mine buys it with HYPE first (MONTRA has a HYPE pool)
   const via = !native && p.devBuy > 0n ? await tokenInfo(pub, row.quote).catch(() => null) : null;
@@ -622,7 +685,7 @@ export async function recoverMontra(pub: PublicClient, seats: FoundSeat[]): Prom
         if (got.length >= 3) break;
       }
       const held = got.find((g) => got.some((x) => x.token.toLowerCase() === g.quote.toLowerCase())) ?? got[0];
-      if (held) holdings.push({ seat: s, token: held.token, symbol: held.symbol, name: held.name, spent: s.arrived });
+      if (held) holdings.push({ seat: s, token: getAddress(held.token), symbol: held.symbol, name: held.name, spent: s.arrived });
     }
   }
   return { mines, holdings };
@@ -776,4 +839,240 @@ export async function montraCandles(token: Address, interval: string, api = MONT
   if (!r.ok) throw new Error(`Montra's chart answered ${r.status}.`);
   const j = (await r.json()) as { candles: { t: number; open: string; high: string; low: string; close: string }[] };
   return j.candles.map((k) => ({ t: Math.floor(k.t / 1000), o: Number(k.open), h: Number(k.high), l: Number(k.low), c: Number(k.close) }));
+}
+
+// ── private launches through Cloak's launcher: a permanent fee box per launch ───────────────────────────────────
+//
+// The launcher (CloakMontraLauncher) is the creator of every token launched through it, so a launch names no one.
+// The creator side of the fees goes to that launch's CloakFeeBox: permanent, ownerless, and able to send fees only to
+// one receive address of the creator's private account (index FEE_ROUTE_BASE + k for the creator's k-th launch).
+// The box's controller is a key derived from the private account's seed (so from the connected wallet), which can only
+// sign two things: a claim that refunds the relay's gas, and a repoint of the destination. Lose the device: connect the
+// same wallet, and recoverLaunches finds every box again from the controllers' Launched events.
+//
+// The launch itself is paid from a seat funded from the private balance; that seat keeps the first buy's tokens and
+// is a holding like any other (labelled with the router, so recovery finds it as one).
+
+
+export const LAUNCHER_ABI = launcherBuild.CloakMontraLauncher.abi as Abi;
+export const LAUNCHER_BYTECODE = launcherBuild.CloakMontraLauncher.bytecode as Hex;
+export const FEE_BOX_ABI = launcherBuild.CloakFeeBox.abi as Abi;
+/** Cloak's launcher on Elysium mainnet: not deployed yet (deployLauncher, once). */
+export const MONTRA_LAUNCHER: Address | undefined = undefined;
+/** Receive-address indexes kept for fee boxes: base + k for the k-th launch (seat fallbacks use 10M to 1.01B). */
+export const FEE_ROUTE_BASE = 2_000_000_000;
+/** Gas a box claim costs at most (hook or splitter, plus the forward), for the relay's refund. */
+export const BOX_CLAIM_GAS = 260_000n;
+/** Launches with no Launched event for this many indexes in a row end the scan. */
+const RECOVER_GAP = 5;
+
+export interface PrivateLaunch {
+  /** The creator's k-th launch: its controller key and its receive address both come from k. */
+  k: number;
+  token: Address;
+  poolId: Hex;
+  hook: Address;
+  box: Address;
+  /** The fee splitter, when the creator shares the fees with holders or us. */
+  splitter?: Address;
+  /** Where the box sends fees (receive address FEE_ROUTE_BASE + k, unless repointed). */
+  destination: Address;
+  symbol: string;
+  name: string;
+  launchTx: Hex;
+  /** The seat that paid for the launch and holds the first buy's tokens. */
+  holding?: Holding;
+}
+
+/** What the fee-box flows need from the private account (the SDK's GloamPrivate). */
+export interface FeeAccount {
+  receiveAddress(n: number): Promise<Address>;
+  collectReceived(n: number, onStatus?: Status): Promise<unknown[]>;
+}
+
+/** The controller key of the creator's k-th fee box, derived from the private account's seed. */
+export function feeController(core: GloamCore, k: number): PrivateKeyAccount {
+  const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const h = BigInt(keccak256(encodeAbiParameters([{ type: "string" }, { type: "uint256" }, { type: "uint256" }], ["cloak-montra-feebox-v1", core.keys.noteSeed, BigInt(k)])));
+  return privateKeyToAccount(toHex((h % (N - 1n)) + 1n, { size: 32 }));
+}
+
+/** The receive-address index of the creator's k-th fee box. */
+export const feeRouteIndex = (k: number) => FEE_ROUTE_BASE + k;
+
+/** Deploy the launcher (once per chain): it reads Montra's factory from the registry, and checks it again on every launch. */
+export async function deployLauncher(wallet: { deployContract: (a: never) => Promise<Hex> }, pub: PublicClient, registry: Address = MONTRA_REGISTRY): Promise<Address> {
+  const hash = await wallet.deployContract({ abi: LAUNCHER_ABI, bytecode: LAUNCHER_BYTECODE, args: [registry] } as never);
+  const rc = await pub.waitForTransactionReceipt({ hash });
+  if (!rc.contractAddress) throw new Error("The launcher didn't deploy.");
+  return rc.contractAddress;
+}
+
+/** The fee route with the box in the creator's slot: the box alone, or one slot of a split. */
+export function boxRoute(box: Address, s: LaunchInput["split"]): { recipients: Address[]; shares: number[] } {
+  if (s.creator <= 0) throw new Error("A private launch through the launcher needs a creator share: that's what the fee box is for.");
+  const r = feeRoute(box, s);
+  return r.recipients.length ? r : { recipients: [box], shares: [10_000] };
+}
+
+/** The next unused k for this private account (after the launches recoverLaunches finds). */
+export async function nextLaunchIndex(pub: PublicClient, launcher: Address, core: GloamCore, fromBlock = 0n): Promise<number> {
+  const found = await recoverLaunches(pub, launcher, core, fromBlock);
+  return found.length ? Math.max(...found.map((l) => l.k)) + 1 : 0;
+}
+
+/**
+ * Launch a token privately through Cloak's launcher. A seat funded from the private balance (in pieces if asked) pays
+ * Montra's launch fee and the first buy and keeps the bought tokens; the launcher is the creator, and the creator's
+ * share of the fees goes to a new permanent fee box that forwards only to receive address FEE_ROUTE_BASE + k.
+ */
+export async function launchPrivate(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, plan: SeatPlan, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
+  const pub = core.config.publicClient as PublicClient;
+  const { factory, router } = await montraAddresses(pub);
+  const fee = (await pub.readContract({ address: factory, abi: ABI.factory, functionName: "launchFee" })) as bigint;
+  const value = p.devBuy + fee;
+  const fund = value > 0n ? value : MINE_FLOAT;
+  if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
+  p = { ...p, choice: await freshChoice(pub, p.choice) };
+  const row = { quote: p.choice.quote };
+  const native = row.quote.toLowerCase() === HYPE;
+  const via = !native && p.devBuy > 0n ? await tokenInfo(pub, row.quote).catch(() => null) : null;
+  if (!native && p.devBuy > 0n && (!via || via.quote.toLowerCase() !== HYPE)) throw new Error("A first buy in this pairing needs its token, which can't be bought with HYPE through Montra's pools: launch without one.");
+  if (p.pieces?.length && p.pieces.reduce((a, b) => a + b, 0n) !== fund) throw new Error("The pieces must add up to the dev buy plus the launch fee.");
+
+  const controller = feeController(core, k).address;
+  const destination = await acct.receiveAddress(feeRouteIndex(k));
+  const salt = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const box = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller, salt] })) as Address;
+  const route = boxRoute(box, p.split); // checked before any money moves
+
+  const seat = await openFundedSeat(core, fund, plan, p.days ?? HOLDING_DAYS, router, p.pieces, onStatus);
+  let firstBuy = p.devBuy;
+  if (via) {
+    onStatus(`Buying ${via.symbol} for the first buy`);
+    firstBuy = await seatSwap(core, seat, [via], true, p.devBuy, 1_000, onStatus);
+    await seatCall(core, seat, { target: row.quote, data: encodeFunctionData({ abi: ERC20_MOVE, functionName: "approve", args: [launcher, firstBuy] }) });
+  }
+  onStatus("Launching through Cloak's launcher");
+  const data = encodeFunctionData({
+    abi: LAUNCHER_ABI,
+    functionName: "launch",
+    args: [launchParams(route, p, salt, firstBuy), p.choice, controller, destination, builderSuffix()],
+  });
+  const launchTx = await seatCall(core, seat, { target: launcher, value: native ? value : fee, data });
+  const rc = await pub.waitForTransactionReceipt({ hash: launchTx });
+  let ev: Record<string, unknown> | undefined;
+  for (const l of rc.logs) {
+    if (l.address.toLowerCase() !== launcher.toLowerCase()) continue;
+    try {
+      const e = decodeEventLog({ abi: LAUNCHER_ABI, data: l.data, topics: l.topics });
+      if (e.eventName === "Launched") ev = e.args as unknown as Record<string, unknown>;
+    } catch {}
+  }
+  if (!ev) throw new Error("The launch didn't go through.");
+  const token = ev.token as Address;
+  const info = await tokenInfo(pub, token);
+  const splitter = ev.splitter as Address;
+  return {
+    k, token, poolId: info.poolId, hook: info.hook, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter, destination,
+    symbol: info.symbol, name: info.name, launchTx,
+    holding: { seat, token, symbol: info.symbol, name: info.name, spent: p.devBuy },
+  };
+}
+
+/** A fee box's money: still in Montra, sitting in the box, and waiting at its destination for the creator to collect. */
+export async function feeBoxView(pub: PublicClient, l: Pick<PrivateLaunch, "box" | "hook" | "poolId" | "splitter" | "destination">): Promise<{ owed: bigint; inBox: bigint; waiting: bigint }> {
+  const { lens } = await montraAddresses(pub);
+  const pool = (await pub.readContract({ address: lens, abi: ABI.lens, functionName: "creatorClaimable", args: [l.hook, l.poolId] })) as bigint;
+  let owed = pool;
+  if (l.splitter) {
+    const [o, recipients, shares] = await Promise.all([
+      pub.readContract({ address: l.splitter, abi: ABI.splitter, functionName: "owed", args: [l.box] }) as Promise<bigint>,
+      pub.readContract({ address: l.splitter, abi: ABI.splitter, functionName: "recipients" }) as Promise<Address[]>,
+      pub.readContract({ address: l.splitter, abi: ABI.splitter, functionName: "shares" }) as Promise<readonly number[]>,
+    ]);
+    const i = recipients.findIndex((a) => a.toLowerCase() === l.box.toLowerCase());
+    owed = o + (i < 0 ? 0n : (pool * BigInt(shares[i])) / 10_000n);
+  }
+  const [inBox, waiting] = await Promise.all([pub.getBalance({ address: l.box }), pub.getBalance({ address: l.destination })]);
+  return { owed, inBox, waiting };
+}
+
+const SIG_LIFE = 3_600n;
+
+/**
+ * Claim a fee box into the private balance: the controller signs a claim refunding the relay's gas (the claim's, and
+ * the deposit's that follows) out of the fees, the relay sends it, and the receive address is swept into the private
+ * balance. Refuses amounts that don't cover their gas 1.5 times; what's already waiting at the address is collected
+ * either way.
+ */
+export async function claimFeeBox(core: GloamCore, acct: FeeAccount, l: PrivateLaunch, onStatus: Status = () => {}): Promise<{ claimed: bigint; refund: bigint; collected: bigint }> {
+  const pub = core.config.publicClient as PublicClient;
+  const v = await feeBoxView(pub, l);
+  const gp = await pub.getGasPrice();
+  const refund = gp * (BOX_CLAIM_GAS + PAYOUT_GAS.deposit);
+  let claimed = 0n;
+  if ((v.owed + v.inBox) * 10_000n >= refund * WORTH_BPS) {
+    onStatus("Claiming your creator fees from the fee box");
+    const box = l.box;
+    const nonce = (await pub.readContract({ address: box, abi: FEE_BOX_ABI, functionName: "nonce" })) as bigint;
+    const deadline = (await pub.getBlock()).timestamp + SIG_LIFE;
+    const signature = await feeController(core, l.k).signTypedData({
+      domain: { name: "CloakFeeBox", version: "1", chainId: await pub.getChainId(), verifyingContract: box },
+      types: { Claim: [{ name: "refund", type: "uint256" }, { name: "refundTo", type: "address" }, { name: "nonce", type: "uint256" }, { name: "deadline", type: "uint256" }] },
+      primaryType: "Claim",
+      message: { refund, refundTo: zeroAddress, nonce, deadline },
+    });
+    const before = await pub.getBalance({ address: l.destination });
+    const hash = await core.config.submit({ kind: "feebox", to: box, data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "claimWithRefund", args: [refund, zeroAddress, deadline, signature] }) } as never);
+    await pub.waitForTransactionReceipt({ hash: hash as Hex });
+    claimed = (await pub.getBalance({ address: l.destination })) - before;
+  } else if (v.waiting === 0n) throw new Error("Not worth claiming yet: the fees don't cover their own gas.");
+  onStatus("Moving your fees into your private balance");
+  const waiting = await pub.getBalance({ address: l.destination });
+  await acct.collectReceived(feeRouteIndex(l.k), onStatus);
+  const collected = waiting - (await pub.getBalance({ address: l.destination }));
+  return { claimed, refund: claimed > 0n ? refund : 0n, collected };
+}
+
+/** Point a fee box at a new destination (say, another receive address), signed by its controller and sent by the relay. */
+export async function repointFeeBox(core: GloamCore, l: PrivateLaunch, destination: Address): Promise<Hex> {
+  const pub = core.config.publicClient as PublicClient;
+  const nonce = (await pub.readContract({ address: l.box, abi: FEE_BOX_ABI, functionName: "nonce" })) as bigint;
+  const deadline = (await pub.getBlock()).timestamp + SIG_LIFE;
+  const signature = await feeController(core, l.k).signTypedData({
+    domain: { name: "CloakFeeBox", version: "1", chainId: await pub.getChainId(), verifyingContract: l.box },
+    types: { Repoint: [{ name: "destination", type: "address" }, { name: "nonce", type: "uint256" }, { name: "deadline", type: "uint256" }] },
+    primaryType: "Repoint",
+    message: { destination, nonce, deadline },
+  });
+  return (await core.config.submit({ kind: "feebox", to: l.box, data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "repoint", args: [destination, deadline, signature] }) } as never)) as Hex;
+}
+
+/**
+ * Every launch this private account made through the launcher, found from the chain alone: the controllers of k = 0,
+ * 1, 2, … are derived from the seed and looked up in the launcher's Launched events until RECOVER_GAP misses in a row.
+ * The first-buy holdings come back through recoverSeats/recoverMontra like any holding.
+ */
+export async function recoverLaunches(pub: PublicClient, launcher: Address, core: GloamCore, fromBlock = 0n): Promise<PrivateLaunch[]> {
+  const out: PrivateLaunch[] = [];
+  for (let k = 0, miss = 0; miss < RECOVER_GAP; k++) {
+    const controller = feeController(core, k).address;
+    const logs = await pub.getContractEvents({ address: launcher, abi: LAUNCHER_ABI, eventName: "Launched", args: { controller } as never, fromBlock });
+    if (!logs.length) {
+      miss++;
+      continue;
+    }
+    miss = 0;
+    for (const l of logs) {
+      const e = l.args as unknown as Record<string, unknown>;
+      const token = e.token as Address;
+      const info = await tokenInfo(pub, token);
+      const box = e.box as Address;
+      const destination = (await pub.readContract({ address: box, abi: FEE_BOX_ABI, functionName: "destination" })) as Address;
+      const splitter = e.splitter as Address;
+      out.push({ k, token, poolId: info.poolId, hook: info.hook, box, splitter: splitter === zeroAddress ? undefined : splitter, destination, symbol: info.symbol, name: info.name, launchTx: l.transactionHash! });
+    }
+  }
+  return out;
 }
