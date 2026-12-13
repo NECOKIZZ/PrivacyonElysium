@@ -1,9 +1,10 @@
-# Montra: private launches through Cloak's launcher, with a permanent fee box
+# Montra: private launches through our launcher, with a permanent fee box
 
 Contracts: `projects/montra/contracts/` (`CloakMontraLauncher.sol`, `CloakLaunchEscrow.sol`, `CloakFeeBox.sol`), built by
 `npm run build:launcher` into `projects/montra/src/launcher.json`. App side, in `projects/montra/src/index.ts`:
-`prepareLaunch` / `sendLaunch` (or `launchPrivate`, both), `launchExit`, `claimFeeBox`, `repointFeeBox`,
-`recoverLaunches`. Test: `npm run test:montra:launcher` (mainnet fork, Gloam's post-quantum vault).
+`launchCost`, `launchPrivate`, `reclaimLaunchAddress`, `claimFeeBox`, `repointFeeBox`, `recoverLaunches` (and, for an
+own keeper later, `prepareEscrowLaunch` / `sendEscrowLaunch` / `launchExit`). Test: `npm run test:montra:launcher`
+(mainnet fork, Gloam's post-quantum vault, **Cloak's relay code unmodified** as the relay; see `test/cloak-relay/`).
 
 Montra no longer uses seats. Private buying, selling and holding of Montra tokens (the old mine and holding seats) are
 retired for now and come back with private trading. Eloscape, Pantheon and HyperFlow still use seats.
@@ -13,43 +14,60 @@ retired for now and come back with private trading. Eloscape, Pantheon and Hyper
 A seat made the creator hid the wallet, but seats expire (two years at most) while creator fees run for as long as the
 token trades. A creator whose fees could be followed to a public wallet gets tracked and FUDded on every move.
 
+## Asks nothing of Cloak
+
+Privacy on Elysium only uses what Cloak already offers. Cloak's relay sends a fixed set of calls: vault transfers and
+cash-outs (to any ordinary address), memo posts, and the receive-address shield. It refuses anything else (our launcher,
+a fee box). So the launch is split so that the relay only ever does those things, and the rest is sent by a one-time
+address of the creator's own that pays its own gas. The test runs Cloak's relay code byte for byte and checks that every
+relayed call is one of those, and that the relay refuses the launcher and the box.
+
 ## How it works
 
-1. **Launch: one note, one transaction.** The app proves one HYPE note of Gloam's vault (Montra's launch fee plus the
-   first buy, plus the vault's exit fee) spent to a **one-time escrow address**: a CREATE2 address of the launcher,
-   derived from the note's nullifier, the amount, `launchHash` (every field Montra gets, the fee box, and where the
-   first buy goes), a refund note, a one-time exit key and a deadline. Cloak's relay sends `launch(...)` (its proofs
-   staged in parts first: post-quantum proofs are bigger than one Elysium transaction takes). The launcher unshields
-   the note to the escrow, opens it (`CloakLaunchEscrow` pays the launcher and leaves only an invalid opcode behind),
-   calls Montra's `launchWith`, and sends the first buy's tokens to the creator's **dev address** for this launch (a
-   key from the private account's seed). Any HYPE left over goes to the fee box's destination. The launcher keeps
-   nothing.
-2. **Fee box.** In the same transaction the launcher makes a **fee box** for this launch (a minimal clone) and checks
-   it's in the fee route: alone, or as the creator's slot of a split with holders and our builder slot. The box:
-   - has no owner and no expiry;
-   - can only send HYPE to one **destination**: a receive address of the creator's private account (index
-     `2,000,000,000 + k` for the creator's k-th launch), or a gas refund on a claim the controller signed;
-   - forwards any token it holds (a token-paired pool's fees) to the same destination with `sweep`.
-3. **Fees.** Anyone can call `claim()`: the box pulls the creator fees from Montra's hook (or its splitter) and forwards
-   all of it to the destination, where it waits. The creator collects it into the private balance whenever they like:
-   **Claim** in the app signs a `claimWithRefund` (the box pays the relay the claim's and the deposit's gas out of the
-   fees), then shields the receive address. Nothing runs, and nothing costs anything, unless someone asks.
-4. **Controller.** A key derived from the private account's seed, so from the connected wallet. It never sends a
-   transaction and never holds money. It can sign exactly two things: a claim with a refund, and a **repoint** of the
-   destination (in case receive addresses ever have a problem). Signatures carry a nonce and a deadline.
-5. **If the proof travels alone.** Anyone who sees the launch's unshield could send it by itself: the note then sits
-   at the escrow address, which only this launch can open. Calling the same launch again then puts it back into the
-   vault as the refund note made in advance (`LaunchRefund`), the rest to the destination. If even that can't land
-   (the vault's deposit cap is full), the one-time exit key signs the escrow's money out to an address of the creator's
-   choosing (`exit`). The page keeps a proved launch as **Unfinished** until it lands: Send again, Drop, or Take out.
-6. **Recovery.** Connect the same wallet anywhere: the controllers for k = 0, 1, 2, … are derived again and looked up in
-   the launcher's `Launched` events, which give every box, token and destination; the dev addresses come from the same
-   k. Nothing is stored on a server.
+1. **Launch address.** Launch k of a private account has its own **launch address**: a key derived from the account's
+   seed (so from the connected wallet), never linked to the wallet or to the other launches.
+2. **Cash out.** The app asks Cloak's relay for one cash-out from the private balance to the launch address:
+   Montra's launch fee + the first buy + a gas budget (the launch and four claims, at twice today's gas price), plus the
+   vault's exit fee (`launchCost`).
+3. **Launch.** The launch address calls `launchDirect` on our launcher, paying its own gas. In the same transaction the
+   launcher makes the launch's **fee box** (a minimal clone), checks it's in the fee route (alone, or as the creator's
+   slot of a split with holders and our builder slot), calls Montra's `launchWith` as the creator, and returns the
+   first buy's tokens and any HYPE left over to the launch address. The launcher keeps nothing.
+4. **Fee box.** No owner, no expiry. It can only send HYPE to one **destination**: a receive address of the creator's
+   private account (index `2,000,000,000 + k`), or a gas refund on a claim the controller signed. It forwards any token
+   it holds to the same destination with `sweep`.
+5. **Fees.** Anyone can call `claim()`: the box pulls the creator fees from Montra's hook (or its splitter) and forwards
+   them to the destination, where they wait. **Claim** in the app has the launch address send `claimWithRefund` (signed
+   by the controller; the box pays the launch address's gas back out of the fees, so its gas budget doesn't run down),
+   then Cloak's relay shields the receive address into the private balance. If the launch address ever runs low, the
+   app cashes out a little more to it first.
+6. **Controller.** Another key from the seed. It never sends a transaction and never holds money. It signs exactly two
+   things: a claim with a refund, and a **repoint** of the destination (to receive index
+   `2,000,000,000 + k + j·100,000,000`, in case a receive address ever has a problem). Signatures carry a nonce and a
+   deadline. The launch address sends them.
+7. **If a launch fails after the cash out** (Montra refuses the terms, the price moved), the HYPE waits at the launch
+   address. The page shows it as **Unfinished**: launching again uses it without a second cash-out, or **Bring it back**
+   shields it into the private balance (`reclaimLaunchAddress`). The launch address pays that deposit itself and must
+   hold its full gas limit up front (the SDK sets 17.9M for a post-quantum proof check that uses about 5.6M), so a few
+   hundredths of a HYPE stay behind; the next launch, which uses the same address, uses them.
+8. **Recovery.** Connect the same wallet anywhere: the controllers for k = 0, 1, 2, … are derived again and looked up in
+   the launcher's `Launched` events, which give every box, token and destination; the launch addresses come from the
+   same k. Nothing is stored on a server.
+
+The trade-offs against a one-transaction launch: two transactions instead of one, and the launch address is visible
+holding HYPE (and the dev buy) between them, but it is new and unlinked. Cloak's relay has a shared hourly gas budget
+(1 HYPE by default), so at busy times the cash-out may have to wait.
+
+## Kept for an own keeper: the escrow launch
+
+`launch(...)` / `exit(...)` (one note, one transaction, through a one-time CREATE2 escrow bound to every field of the
+launch, with a refund note and an exit key) stays in the contract and the SDK. Cloak's relay doesn't send it, so it
+needs a keeper of our own; the test sends it with one, and checks the refund and exit paths.
 
 ## What an observer sees
 
 Token → fee box → a receive address → Gloam's vault. The launcher is the creator of every Cloak launch; the box names
-no one; the receive address and the dev address are unlinked to the wallet, and each launch has its own, so launches
+no one; the receive address and the launch address are unlinked to the wallet, and each launch has its own, so launches
 don't link to each other. The amounts and times of claims are public, as are the creator's later withdrawals from the
 vault: wait and use round amounts before moving fees anywhere public.
 
@@ -60,8 +78,8 @@ Public launches stay public: tokens already launched from a known wallet are not
 Gloam's vault moved to post-quantum proofs (`@cloakely/sdk` 1.0.2, vault `0x10c4…87e1`). A spend's proof is about
 152 KB and a deposit's about 61 KB, more than one Elysium transaction carries (95,000 bytes), so the relay writes a
 spend's proof to Gloam's proof stage in parts and then forwards the call (`walletCoreSubmitter` does the same in the
-tests). A launch costs about 16M gas to stage plus the launch itself; a shield about 5.6M. The fee box's claim refund
-counts a 6M-gas deposit. The old vault is kept for moving out only: every page shows a **Move it** banner while the
+tests). A cash-out costs about 25M gas (staging included) and a shield about 5.6M, both paid by the relay;
+the launch itself about 1.1M (1.25M with a splitter) and a claim about 0.3M, paid by the launch address. The old vault is kept for moving out only: every page shows a **Move it** banner while the
 account still has HYPE there.
 
 ## Montra's change on 12 Dec 2026
@@ -89,6 +107,5 @@ first buy), `BadRecipient` (first buy to zero, the launcher, the vault or the fa
 
 - Deploy the launcher once (`deployLauncher`, on Gloam's post-quantum vault and Montra's registry) and set
   `MONTRA_LAUNCHER` (or `VITE_MONTRA_LAUNCHER` for the site).
-- Cloak's relay must send `kind: "montraLaunch"` calls to the launcher (`launch`, `exit`; staged like any post-quantum
-  spend) and `kind: "feebox"` calls (`claimWithRefund`, `repoint`) to a box whose `launcher()` is ours.
+- Nothing to ask of Cloak: the launch uses only the cash-out, memo and receive calls its relay already sends.
 - An independent review of the three contracts before real money.

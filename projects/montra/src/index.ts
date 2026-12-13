@@ -19,7 +19,7 @@
  * Contracts and ABIs are Montra's own (montramarkets.xyz/docs/abis.json, build in abis.json): every address is read
  * from Montra's registry, as Montra's docs ask. Checked on a fork of Elysium mainnet (test/montra-launcher.fork.ts).
  */
-import { decodeEventLog, encodeAbiParameters, encodeFunctionData, keccak256, parseAbi, stringToHex, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient } from "viem";
+import { createWalletClient, custom, decodeEventLog, encodeAbiParameters, encodeFunctionData, keccak256, parseAbi, stringToHex, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import type { GloamCore } from "@cloakely/sdk";
 import { HYPE, PRIVACY, exitFeeBps, grossFor, type Status } from "@privacy-for-elysium/eloscape";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
@@ -299,8 +299,6 @@ export function launchCalldata(creator: Address, p: LaunchInput, salt: Hex, code
   return (data + builderSuffix(code).slice(2)) as Hex;
 }
 
-/** Gas estimate for the deposit that shields a claim (post-quantum shield proofs cost about 5.6M), for the relay's refund. */
-export const PAYOUT_GAS = { deposit: 6_000_000n };
 /** A fee claim runs only when what it claims covers its gas this many basis points over (1.5 times). */
 const WORTH_BPS = 15_000n;
 
@@ -453,18 +451,21 @@ export async function montraCandles(token: Address, interval: string, api = MONT
   return j.candles.map((k) => ({ t: Math.floor(k.t / 1000), o: Number(k.open), h: Number(k.high), l: Number(k.low), c: Number(k.close) }));
 }
 
-// ── private launches through Cloak's launcher: one note, one transaction, a permanent fee box ───────────────────
+// ── private launches through Cloak's launcher: a launch address, a permanent fee box ─────────────────────────────
 //
 // The launcher (CloakMontraLauncher) is the creator of every token launched through it, so a launch names no one.
 // The creator side of the fees goes to that launch's CloakFeeBox: permanent, ownerless, and able to send fees only to
 // one receive address of the creator's private account (index FEE_ROUTE_BASE + k for the creator's k-th launch).
 // The box's controller is a key derived from the private account's seed (so from the connected wallet), which can only
-// sign two things: a claim that refunds the relay's gas, and a repoint of the destination. Lose the device: connect the
-// same wallet, and recoverLaunches finds every box again from the controllers' Launched events.
+// sign two things: a claim that refunds its sender's gas, and a repoint of the destination. Lose the device: connect
+// the same wallet, and recoverLaunches finds every box again from the controllers' Launched events.
 //
-// The launch is paid with one HYPE note spent to a CREATE2 escrow address that is derived from everything the launch
-// does (launchHash) plus a refund note and a one-time exit key, so a proof sent on its own can't be used for anything
-// else. The first buy's tokens go to the creator's dev address for that launch, a key from the same seed.
+// Each launch has its own **launch address**, also a key from the seed (devAccount). Cloak's relay cashes one note out
+// of the vault to it, as it does any cash out; the launch address calls launchDirect itself and pays its own gas, and
+// keeps the first buy's tokens and a little HYPE for gas. It sends the box's claims too (the box refunds the gas), so
+// nothing here needs a relay that knows the launcher: Privacy on Elysium only uses what Cloak's relay already serves
+// (the cash out, the memo, and the receive address's shield). The launcher's one-call escrow launch (launch, exit)
+// stays for a relay that serves it, our own keeper one day: prepareEscrowLaunch and sendEscrowLaunch.
 
 export const LAUNCHER_ABI = launcherBuild.CloakMontraLauncher.abi as Abi;
 export const LAUNCHER_BYTECODE = launcherBuild.CloakMontraLauncher.bytecode as Hex;
@@ -505,17 +506,18 @@ export interface PrivateLaunch {
   splitter?: Address;
   /** Where the box sends fees (receive address FEE_ROUTE_BASE + k, unless repointed). */
   destination: Address;
-  /** Where the first buy's tokens went: this launch's dev address (devAccount(core, k)). */
+  /** This launch's own address (devAccount(core, k)): it sent the launch, holds the first buy's tokens and a little HYPE for gas. */
   dev: Address;
   symbol: string;
   name: string;
   launchTx: Hex;
 }
 
-/** What the fee-box flows need from the private account (the SDK's GloamPrivate). */
+/** What the launch and fee-box flows need from the private account (the SDK's GloamPrivate). */
 export interface FeeAccount {
   receiveAddress(n: number): Promise<Address>;
   collectReceived(n: number, onStatus?: Status): Promise<unknown[]>;
+  shieldHype(wallet: WalletClient, amount: bigint, onStatus?: Status): Promise<Hex>;
 }
 
 function seedKey(core: GloamCore, tag: string, k: number): PrivateKeyAccount {
@@ -526,7 +528,7 @@ function seedKey(core: GloamCore, tag: string, k: number): PrivateKeyAccount {
 /** The controller key of the creator's k-th fee box, derived from the private account's seed. */
 export const feeController = (core: GloamCore, k: number): PrivateKeyAccount => seedKey(core, "cloak-montra-feebox-v1", k);
 
-/** The dev address of the creator's k-th launch (where its first buy goes), derived from the private account's seed. */
+/** The launch address of the creator's k-th launch (it sends the launch and the claims, and keeps the first buy), from the seed. */
 export const devAccount = (core: GloamCore, k: number): PrivateKeyAccount => seedKey(core, "cloak-montra-dev-v1", k);
 
 /** The receive-address index of the creator's k-th fee box. */
@@ -558,18 +560,122 @@ export async function nextLaunchIndex(pub: PublicClient, launcher: Address, core
   return found.length ? Math.max(...found.map((l) => l.k)) + 1 : 0;
 }
 
-/** The note a launch spends: Montra's launch fee plus the first buy, after the vault's exit fee. */
-export async function launchCost(pub: PublicClient, devBuy: bigint): Promise<{ launchFee: bigint; note: bigint }> {
+/** Gas a launchDirect takes at most (the fee box, Montra's launch and first buy; measured on a mainnet fork, with room). */
+export const LAUNCH_GAS = 3_000_000n;
+/** Box claims the launch address keeps gas for, on top of the launch (each claim refunds its own gas after). */
+export const CLAIMS_KEPT = 4n;
+/** Gas price headroom on what a launch address is funded with: twice today's price. */
+const GAS_HEADROOM = 2n;
+
+/** A launch's cost: Montra's fee, the gas its launch address keeps, what's cashed out to it, and the note that pays it. */
+export async function launchCost(pub: PublicClient, devBuy: bigint): Promise<{ launchFee: bigint; gas: bigint; cashOut: bigint; note: bigint }> {
   const { factory } = await montraAddresses(pub);
-  const [launchFee, feeBps] = await Promise.all([
+  const [launchFee, feeBps, gp] = await Promise.all([
     pub.readContract({ address: factory, abi: ABI.factory, functionName: "launchFee" }) as Promise<bigint>,
     exitFeeBps(pub),
+    pub.getGasPrice(),
   ]);
-  const need = launchFee + devBuy;
-  return { launchFee, note: need === 0n ? 0n : grossFor(need, feeBps) };
+  const gas = gp * GAS_HEADROOM * (LAUNCH_GAS + BOX_CLAIM_GAS * CLAIMS_KEPT);
+  const cashOut = launchFee + devBuy + gas;
+  return { launchFee, gas, cashOut, note: grossFor(cashOut, feeBps) };
 }
 
-/** A launch proved and ready to send: kept until it lands, so its escrow can be exited if it ever has to. */
+/** A wallet for a seed-derived key (a launch address), signing here and sending through `pub`'s RPC. */
+export function seedWallet(pub: PublicClient, account: PrivateKeyAccount): WalletClient {
+  return createWalletClient({ account, chain: pub.chain, transport: custom({ request: pub.request as never }) });
+}
+
+/**
+ * Make sure `to` holds at least `want` HYPE: cash out what's missing from the private balance (through the account's
+ * relay, a plain cash out), and wait until it's there. Returns what was cashed out (0 when it already had enough).
+ */
+export async function fundFromPrivate(core: GloamCore, to: Address, want: bigint, onStatus: Status = () => {}): Promise<bigint> {
+  const pub = core.config.publicClient as PublicClient;
+  const have = await pub.getBalance({ address: to });
+  if (have >= want) return 0n;
+  const gross = grossFor(want - have, await exitFeeBps(pub));
+  onStatus("Cashing out to the launch address");
+  const hs = (await core.withdraw(HYPE, to, gross, onStatus)) as Hex[];
+  for (const h of hs) {
+    const r = await pub.waitForTransactionReceipt({ hash: h, timeout: 300_000 });
+    if (r.status !== "success") throw new Error("The cash out to the launch address failed; your HYPE is still private.");
+  }
+  for (let i = 0; (await pub.getBalance({ address: to })) < want; i++) {
+    if (i > 120) throw new Error("The cash out landed but the launch address is still short.");
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return gross;
+}
+
+/**
+ * Launch a token privately through Cloak's launcher. One note is cashed out to this launch's own address (skipped
+ * when an earlier try already funded it), which calls launchDirect: the launcher is the creator, the creator's share of
+ * the fees goes to a new permanent fee box paying only receive address FEE_ROUTE_BASE + k, and the first buy's tokens
+ * and the gas money stay at the launch address. If the launch fails, the HYPE waits there: launch again with the same
+ * k (it's used, not cashed out twice), or bring it back with reclaimLaunchAddress.
+ */
+export async function launchPrivate(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
+  const pub = core.config.publicClient as PublicClient;
+  if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
+  if (p.choice.quote.toLowerCase() !== HYPE && p.devBuy > 0n) throw new Error("A first buy needs a HYPE pairing: the launch is paid in HYPE. Launch this pairing without one.");
+  const cost = await launchCost(pub, p.devBuy);
+  const choice = await freshChoice(pub, p.choice);
+  const op = devAccount(core, k);
+  const controller = feeController(core, k).address;
+  const destination = await acct.receiveAddress(feeRouteIndex(k));
+  const salt = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const box = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller, salt] })) as Address;
+  const params = launchParams(boxRoute(box, p.split), p, salt);
+  const args = [params, choice, { controller, destination }, builderSuffix()] as const;
+  const value = cost.launchFee + p.devBuy;
+
+  await fundFromPrivate(core, op.address, cost.cashOut, onStatus);
+  onStatus("Launching through Cloak's launcher");
+  const { request } = await pub.simulateContract({ account: op, address: launcher, abi: LAUNCHER_ABI, functionName: "launchDirect", args: args as never, value });
+  const launchTx = await seedWallet(pub, op).writeContract(request as never);
+  const rc = await pub.waitForTransactionReceipt({ hash: launchTx, timeout: 300_000 });
+  if (rc.status !== "success") throw new Error("The launch failed; its HYPE is waiting at the launch address. Launch again to use it.");
+  let ev: Record<string, unknown> | undefined;
+  for (const l of rc.logs) {
+    if (l.address.toLowerCase() !== launcher.toLowerCase()) continue;
+    try {
+      const e = decodeEventLog({ abi: LAUNCHER_ABI, data: l.data, topics: l.topics });
+      if (e.eventName === "Launched") ev = e.args as unknown as Record<string, unknown>;
+    } catch {}
+  }
+  if (!ev) throw new Error("The launch didn't go through.");
+  const token = ev.token as Address;
+  const info = await tokenInfo(pub, token);
+  const splitter = ev.splitter as Address;
+  return {
+    k, token, poolId: info.poolId, hook: info.hook, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter,
+    destination, dev: op.address, symbol: info.symbol, name: info.name, launchTx,
+  };
+}
+
+/**
+ * The gas limit the SDK sets on a post-quantum deposit (1.9M + 16M for the proof check; about 5.6M is used), plus a
+ * memo post from the wallet if the relay's memo budget is spent. The wallet must hold limit × max fee up front.
+ */
+export const SHIELD_GAS = 18_200_000n;
+
+/**
+ * Bring a launch address's HYPE back into the private balance (an unfinished launch's money, or gas it no longer
+ * needs), keeping `keep` there. The launch address shields it itself, paying the deposit's gas.
+ */
+export async function reclaimLaunchAddress(core: GloamCore, acct: FeeAccount, k: number, keep = 0n, onStatus: Status = () => {}): Promise<bigint> {
+  const pub = core.config.publicClient as PublicClient;
+  const op = devAccount(core, k);
+  const [bal, gp, fees] = await Promise.all([pub.getBalance({ address: op.address }), pub.getGasPrice(), pub.estimateFeesPerGas().catch(() => ({ maxFeePerGas: 0n }))]);
+  const maxFee = (fees.maxFeePerGas ?? 0n) > gp * GAS_HEADROOM ? fees.maxFeePerGas! : gp * GAS_HEADROOM;
+  const amount = bal - keep - maxFee * SHIELD_GAS;
+  if (amount <= 0n) throw new Error("Not enough at the launch address to be worth bringing back.");
+  onStatus("Bringing the launch address's HYPE back into your private balance");
+  await acct.shieldHype(seedWallet(pub, op), amount, onStatus);
+  return amount;
+}
+
+/** An escrow launch proved and ready to send (for a relay that serves the launcher): kept until it lands, so its escrow can be exited. */
 export interface PreparedLaunch {
   launcher: Address;
   k: number;
@@ -583,16 +689,19 @@ export interface PreparedLaunch {
 }
 
 /**
- * Prove a private launch: one HYPE note of launchCost(...).note, spent to this launch's escrow. Nothing is sent.
+ * Prove an escrow launch: one HYPE note (Montra's fee and the first buy, after the vault's exit fee) spent to this
+ * launch's escrow, for launch() in one call. Nothing is sent. Cloak's relay doesn't serve the launcher, so this is
+ * for a relay that does (our own keeper); launchPrivate is the way that works today.
  * The launcher is the creator; the creator's share of the fees goes to a new permanent fee box that forwards only to
  * receive address FEE_ROUTE_BASE + k; the first buy goes to devAccount(core, k).
  */
-export async function prepareLaunch(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PreparedLaunch> {
+export async function prepareEscrowLaunch(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PreparedLaunch> {
   const pub = core.config.publicClient as PublicClient;
   if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
   if (p.choice.quote.toLowerCase() !== HYPE && p.devBuy > 0n) throw new Error("A first buy needs a HYPE pairing: the private note pays in HYPE. Launch this pairing without one.");
-  const { note: amount } = await launchCost(pub, p.devBuy);
-  if (amount === 0n) throw new Error("Montra's launch is free and there's no first buy: launch it from any wallet, nothing to hide.");
+  const { launchFee } = await launchCost(pub, p.devBuy);
+  const amount = launchFee + p.devBuy === 0n ? 0n : grossFor(launchFee + p.devBuy, await exitFeeBps(pub));
+  if (amount === 0n) throw new Error("Montra's launch is free and there's no first buy: nothing to pay from the note.");
   const choice = await freshChoice(pub, p.choice);
 
   const controller = feeController(core, k).address;
@@ -649,10 +758,10 @@ export class LaunchRefunded extends Error {
 }
 
 /**
- * Send a prepared launch through Cloak's relay (its proofs are staged in parts first: post-quantum proofs are bigger
- * than one Elysium transaction takes). Returns the launch, or throws LaunchRefunded when the note came back instead.
+ * Send a prepared escrow launch through the account's relay (its proofs staged in parts first: post-quantum proofs are
+ * bigger than one Elysium transaction takes). Returns the launch, or throws LaunchRefunded when the note came back.
  */
-export async function sendLaunch(core: GloamCore, x: PreparedLaunch, onStatus: Status = () => {}): Promise<PrivateLaunch> {
+export async function sendEscrowLaunch(core: GloamCore, x: PreparedLaunch, onStatus: Status = () => {}): Promise<PrivateLaunch> {
   const pub = core.config.publicClient as PublicClient;
   onStatus("Launching through Cloak's launcher");
   const launchTx = (await core.config.submit({ kind: "montraLaunch", to: x.launcher, data: x.data } as never)) as Hex;
@@ -681,11 +790,6 @@ export async function sendLaunch(core: GloamCore, x: PreparedLaunch, onStatus: S
     k: x.k, token, poolId: info.poolId, hook: info.hook, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter,
     destination: x.destination, dev: x.dev, symbol: info.symbol, name: info.name, launchTx,
   };
-}
-
-/** Prove and send a private launch (prepareLaunch, then sendLaunch). */
-export async function launchPrivate(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
-  return sendLaunch(core, await prepareLaunch(core, acct, launcher, p, k, onStatus), onStatus);
 }
 
 /**
@@ -725,44 +829,85 @@ export async function feeBoxView(pub: PublicClient, l: Pick<PrivateLaunch, "box"
 
 const SIG_LIFE = 3_600n;
 
+/** Repointed destinations are receive addresses FEE_ROUTE_BASE + k + j * REPOINT_STRIDE (j = 1, 2, …). */
+export const REPOINT_STRIDE = 100_000_000;
+const REPOINTS_TRIED = 8;
+
+/** The receive-address index a box pays (its own, or one it was repointed to), or undefined for an outside address. */
+export async function destinationIndex(acct: FeeAccount, l: Pick<PrivateLaunch, "k" | "destination">): Promise<number | undefined> {
+  for (let j = 0; j <= REPOINTS_TRIED; j++) {
+    const n = feeRouteIndex(l.k) + j * REPOINT_STRIDE;
+    if ((await acct.receiveAddress(n)).toLowerCase() === l.destination.toLowerCase()) return n;
+  }
+  return undefined;
+}
+
+/** Make sure a launch address can pay `gas` at today's price (a little cash out when it can't). */
+async function gasFor(core: GloamCore, op: Address, gas: bigint, onStatus: Status): Promise<void> {
+  const pub = core.config.publicClient as PublicClient;
+  const gp = await pub.getGasPrice();
+  const need = gp * GAS_HEADROOM * gas;
+  if ((await pub.getBalance({ address: op })) >= need) return;
+  onStatus("Topping up the launch address's gas");
+  await fundFromPrivate(core, op, need * CLAIMS_KEPT, onStatus);
+}
+
 /**
- * Claim a fee box into the private balance: the controller signs a claim refunding the relay's gas (the claim's, and
- * the deposit's that follows) out of the fees, the relay sends it, and the receive address is swept into the private
- * balance. Refuses amounts that don't cover their gas 1.5 times; what's already waiting at the address is collected
- * either way.
+ * Claim a fee box into the private balance: the controller signs a claim refunding its sender's gas, the launch
+ * address sends it (the box pays it back), and the receive address is shielded into the private balance (Cloak's
+ * relay sends that, as for any receive address). Refuses amounts that don't cover their gas 1.5 times; what's
+ * already waiting at the address is collected either way.
  */
 export async function claimFeeBox(core: GloamCore, acct: FeeAccount, l: PrivateLaunch, onStatus: Status = () => {}): Promise<{ claimed: bigint; refund: bigint; collected: bigint }> {
   const pub = core.config.publicClient as PublicClient;
   const v = await feeBoxView(pub, l);
   const gp = await pub.getGasPrice();
-  const refund = gp * (BOX_CLAIM_GAS + PAYOUT_GAS.deposit);
+  const op = devAccount(core, l.k);
+  // A box behind a fee splitter costs more to claim than one on the hook: measure it (claim() is open to anyone, so
+  // it simulates without a signature), plus the signature check and the refund payment.
+  const measured = await pub.estimateGas({ account: op.address, to: l.box, data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "claim" }) }).catch(() => BOX_CLAIM_GAS);
+  const claimGas = measured + 40_000n > BOX_CLAIM_GAS ? measured + 40_000n : BOX_CLAIM_GAS;
+  const refund = gp * claimGas;
   let claimed = 0n;
   if ((v.owed + v.inBox) * 10_000n >= refund * WORTH_BPS) {
     onStatus("Claiming your creator fees from the fee box");
-    const box = l.box;
-    const nonce = (await pub.readContract({ address: box, abi: FEE_BOX_ABI, functionName: "nonce" })) as bigint;
+    await gasFor(core, op.address, claimGas, onStatus);
+    const nonce = (await pub.readContract({ address: l.box, abi: FEE_BOX_ABI, functionName: "nonce" })) as bigint;
     const deadline = (await pub.getBlock()).timestamp + SIG_LIFE;
     const signature = await feeController(core, l.k).signTypedData({
-      domain: { name: "CloakFeeBox", version: "1", chainId: await pub.getChainId(), verifyingContract: box },
+      domain: { name: "CloakFeeBox", version: "1", chainId: await pub.getChainId(), verifyingContract: l.box },
       types: { Claim: [{ name: "refund", type: "uint256" }, { name: "refundTo", type: "address" }, { name: "nonce", type: "uint256" }, { name: "deadline", type: "uint256" }] },
       primaryType: "Claim",
       message: { refund, refundTo: zeroAddress, nonce, deadline },
     });
     const before = await pub.getBalance({ address: l.destination });
-    const hash = await core.config.submit({ kind: "feebox", to: box, data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "claimWithRefund", args: [refund, zeroAddress, deadline, signature] }) } as never);
-    await pub.waitForTransactionReceipt({ hash: hash as Hex });
+    const hash = await seedWallet(pub, op).sendTransaction({
+      account: op, chain: pub.chain, to: l.box, gas: (claimGas * 13n) / 10n + 60_000n,
+      data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "claimWithRefund", args: [refund, zeroAddress, deadline, signature] }),
+    } as never);
+    const rc = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
+    if (rc.status !== "success") throw new Error("The fee claim failed.");
     claimed = (await pub.getBalance({ address: l.destination })) - before;
   } else if (v.waiting === 0n) throw new Error("Not worth claiming yet: the fees don't cover their own gas.");
+  const n = await destinationIndex(acct, l);
+  if (n === undefined) return { claimed, refund: claimed > 0n ? refund : 0n, collected: 0n }; // pointed outside: nothing to shield
   onStatus("Moving your fees into your private balance");
   const waiting = await pub.getBalance({ address: l.destination });
-  await acct.collectReceived(feeRouteIndex(l.k), onStatus);
+  await acct.collectReceived(n, onStatus);
   const collected = waiting - (await pub.getBalance({ address: l.destination }));
   return { claimed, refund: claimed > 0n ? refund : 0n, collected };
 }
 
-/** Point a fee box at a new destination (say, another receive address), signed by its controller and sent by the relay. */
-export async function repointFeeBox(core: GloamCore, l: PrivateLaunch, destination: Address): Promise<Hex> {
+/**
+ * Point a fee box at another receive address of the private account (the j-th repoint index, j ≥ 1), or at `to` if
+ * given (an outside address: fees sent there aren't shielded by this app). Signed by its controller, sent by the
+ * launch address. Returns the transaction and the new destination.
+ */
+export async function repointFeeBox(core: GloamCore, acct: FeeAccount, l: PrivateLaunch, j = 1, to?: Address): Promise<{ tx: Hex; destination: Address }> {
   const pub = core.config.publicClient as PublicClient;
+  const destination = to ?? (await acct.receiveAddress(feeRouteIndex(l.k) + j * REPOINT_STRIDE));
+  const op = devAccount(core, l.k);
+  await gasFor(core, op.address, 150_000n, () => {});
   const nonce = (await pub.readContract({ address: l.box, abi: FEE_BOX_ABI, functionName: "nonce" })) as bigint;
   const deadline = (await pub.getBlock()).timestamp + SIG_LIFE;
   const signature = await feeController(core, l.k).signTypedData({
@@ -771,7 +916,13 @@ export async function repointFeeBox(core: GloamCore, l: PrivateLaunch, destinati
     primaryType: "Repoint",
     message: { destination, nonce, deadline },
   });
-  return (await core.config.submit({ kind: "feebox", to: l.box, data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "repoint", args: [destination, deadline, signature] }) } as never)) as Hex;
+  const tx = await seedWallet(pub, op).sendTransaction({
+    account: op, chain: pub.chain, to: l.box,
+    data: encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "repoint", args: [destination, deadline, signature] }),
+  } as never);
+  const rc = await pub.waitForTransactionReceipt({ hash: tx, timeout: 300_000 });
+  if (rc.status !== "success") throw new Error("The repoint failed.");
+  return { tx, destination };
 }
 
 /**

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatEther, isAddress, parseEther, type Address, type WalletClient } from "viem";
 import { fromJson, toJson } from "@cloakely/sdk";
 import {
-  BOX_CLAIM_GAS, BUILDER_CODE, FEE_ROUTE_BASE, LaunchRefunded, MONTRA_LAUNCHER, PAYOUT_GAS, SUPPLY_CHOICES, claimFeeBox, devBalance, feeBoxView, launchCost, launchExit, launchRows, launchTime,
-  nextLaunchIndex, prepareLaunch, recoverLaunches, sendLaunch, tokenCard, type LaunchRow, type PreparedLaunch, type PrivateLaunch, type TokenMarket, type TokenProfile,
+  BOX_CLAIM_GAS, BUILDER_CODE, FEE_ROUTE_BASE, MONTRA_LAUNCHER, SUPPLY_CHOICES, claimFeeBox, devAccount, devBalance, feeBoxView, launchCost, launchPrivate, launchRows, launchTime,
+  nextLaunchIndex, reclaimLaunchAddress, recoverLaunches, tokenCard, type LaunchRow, type PrivateLaunch, type TokenMarket, type TokenProfile,
 } from "@privacy-for-elysium/montra";
 import { Icon, ImagePicker, TokenSheet, num, uploadImage, uploadMetadata, useHypeUsd, type PickedImage } from "./tokenui";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
@@ -29,11 +29,11 @@ const SUPPLY_LABEL: Record<string, string> = { "1000000000": "1B", "10000000000"
 const msg = (e: unknown) => (e instanceof Error ? e.message.split("\n")[0] : String(e));
 
 /** This device's record of the creator's launches (no secrets: every key comes from the private account). */
-type Book = { launches: PrivateLaunch[]; pending: PreparedLaunch[] };
+type Book = { launches: PrivateLaunch[] };
 
 function montraBook(wallet: string) {
   const key = `pfe.montra.v2.99901.${wallet.toLowerCase()}`;
-  const empty = (): Book => ({ launches: [], pending: [] });
+  const empty = (): Book => ({ launches: [] });
   return {
     load(): Book {
       try {
@@ -65,13 +65,14 @@ export function MontraPage() {
   const [outTo, setOutTo] = useState("");
   const [outAmt, setOutAmt] = useState("");
   const [rows, setRows] = useState<LaunchRow[]>([]);
-  const [book, setBook] = useState<Book>({ launches: [], pending: [] });
+  const [book, setBook] = useState<Book>({ launches: [] });
   const [boxView, setBoxView] = useState<Record<string, BoxView>>({});
   const [claimFloor, setClaimFloor] = useState<bigint | null>(null);
   const [cards, setCards] = useState<Record<string, { profile: TokenProfile; market: TokenMarket }>>({});
   const [justLaunched, setJustLaunched] = useState<PrivateLaunch | null>(null);
   const [launchedAt, setLaunchedAt] = useState<Record<string, number>>({});
-  const [exitTo, setExitTo] = useState<Record<string, string>>({});
+  /** HYPE an unfinished launch left at the next launch address (its index, and how much). */
+  const [unfinished, setUnfinished] = useState<{ k: number; amount: bigint } | null>(null);
   const usdPerHype = useHypeUsd();
   const usdOrHype = (hype: number) => (usdPerHype ? `$${num(hype * usdPerHype)}` : `${num(hype)} HYPE`);
   const launcherMaker = { label: "by Cloak's launcher", addr: LAUNCHER ?? "", href: EXPLORER + (LAUNCHER ?? ""), title: "The creator on chain is Cloak's launcher, shared by every private launch" };
@@ -130,13 +131,19 @@ export function MontraPage() {
     setBal(await privateHype(p.core).catch(() => null));
     const b = store.load();
     setBook(b);
-    publicClient.getGasPrice().then((gp) => setClaimFloor((gp * (BOX_CLAIM_GAS + PAYOUT_GAS.deposit) * 3n) / 2n)).catch(() => {});
+    publicClient.getGasPrice().then((gp) => setClaimFloor((gp * BOX_CLAIM_GAS * 3n) / 2n)).catch(() => {});
     const bv: typeof boxView = {};
     for (const l of b.launches) {
       const [v, dev] = await Promise.all([feeBoxView(publicClient, l).catch(() => ({ owed: 0n, inBox: 0n, waiting: 0n })), devBalance(publicClient, l).catch(() => 0n)]);
       bv[l.token] = { ...v, dev };
     }
     setBoxView(bv);
+    // a launch that was cashed out to but didn't go through: its HYPE waits at the next launch address
+    if (LAUNCHER) {
+      const k = await nextLaunchIndex(publicClient, LAUNCHER, p.core).catch(() => null);
+      const amount = k === null ? 0n : await publicClient.getBalance({ address: devAccount(p.core, k).address }).catch(() => 0n);
+      setUnfinished(k !== null && amount > 0n ? { k, amount } : null);
+    }
     // each token's picture, links, price, market cap and liquidity, from the chain
     const got = await Promise.all(b.launches.map((l) => tokenCard(publicClient, l.token).then((c) => [l.token, c] as const).catch(() => null)));
     setCards((old) => ({ ...old, ...Object.fromEntries(got.filter((x) => !!x)) }));
@@ -185,7 +192,7 @@ export function MontraPage() {
         }
       })().catch((e) => console.warn("launch recovery:", e));
     }, "none");
-  const disconnect = () => (setP(null), setWallet(null), setBal(null), setBook({ launches: [], pending: [] }), setSheet(""));
+  const disconnect = () => (setP(null), setWallet(null), setBal(null), setBook({ launches: [] }), setUnfinished(null), setSheet(""));
 
   // ── launch ─────────────────────────────────────────────────────────────────
   // HYPE pairings only: the private note pays in HYPE, so another pairing couldn't have a first buy
@@ -211,18 +218,6 @@ export function MontraPage() {
   }, [devWei]);
   const imageOk = image.kind === "none" || image.kind === "file" || image.kind === "link";
   const canLaunch = !!p && !!LAUNCHER && !busy && imageOk && name.trim().length > 0 && /^[A-Za-z0-9]{1,16}$/.test(symbol) && !!row && creatorBps > 0 && !!cost && cost.note > 0n && (bal ?? 0n) >= cost.note;
-  const finishLaunch = async (x: PreparedLaunch) => {
-    try {
-      const l = await sendLaunch(p!.core, x, setStatus);
-      save((b) => ({ launches: [...b.launches, l], pending: b.pending.filter((y) => y.escrow !== x.escrow) }));
-      setJustLaunched(l);
-      setTimeout(() => document.getElementById("launched")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
-      return l;
-    } catch (e) {
-      if (e instanceof LaunchRefunded) save((b) => ({ ...b, pending: b.pending.filter((y) => y.escrow !== x.escrow) }));
-      throw e;
-    }
-  };
   const launch = () =>
     run("Launching privately", async () => {
       setJustLaunched(null);
@@ -242,8 +237,9 @@ export function MontraPage() {
         ...Object.fromEntries(Object.entries(socials).filter(([, v]) => /^https?:\/\//i.test(v))),
       });
       setStatus("Finding your next launch number");
-      const k = Math.max(await nextLaunchIndex(publicClient, LAUNCHER!, p!.core), ...store!.load().pending.map((x) => x.k + 1));
-      const x = await prepareLaunch(
+      const k = await nextLaunchIndex(publicClient, LAUNCHER!, p!.core);
+      // a cash out, then the launch from this launch's own address: an earlier try's HYPE there is used, not cashed out again
+      const l = await launchPrivate(
         p!.core,
         p!.priv,
         LAUNCHER!,
@@ -262,9 +258,9 @@ export function MontraPage() {
         k,
         setStatus,
       );
-      // kept until it lands: if the send fails halfway, it can be sent again (or its escrow exited) from this page
-      save((b) => ({ ...b, pending: [...b.pending, x] }));
-      await finishLaunch(x);
+      save((b) => ({ launches: [...b.launches, l] }));
+      setJustLaunched(l);
+      setTimeout(() => document.getElementById("launched")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
       setStatus("");
       setName("");
       setSymbol("");
@@ -282,21 +278,10 @@ export function MontraPage() {
       const r = await claimFeeBox(p!.core, p!.priv, l, setStatus);
       setStatus(`${fmt(r.collected)} HYPE of ${l.symbol} fees are in your private balance${r.refund > 0n ? ` (gas ${fmt(r.refund, 6)} HYPE, paid from them)` : ""}.`);
     });
-  const retryPending = (x: PreparedLaunch) => run("Sending the launch again", () => finishLaunch(x));
-  const exitPending = (x: PreparedLaunch) =>
-    run("Taking the launch's HYPE out", async () => {
-      const to = exitTo[x.escrow];
-      if (!to || !isAddress(to)) throw new Error("Enter the address to send it to.");
-      await launchExit(p!.core, x.launcher, x.key, to as Address);
-      save((b) => ({ ...b, pending: b.pending.filter((y) => y.escrow !== x.escrow) }));
-      setStatus(`Sent to ${short(to)}.`);
-    });
-  const dropPending = (x: PreparedLaunch) =>
-    run("Checking the launch", async () => {
-      if (await publicClient.readContract({ address: p!.core.config.pool, abi: [{ type: "function", name: "isSpent", stateMutability: "view", inputs: [{ type: "bytes32" }], outputs: [{ type: "bool" }] }], functionName: "isSpent", args: [x.key.nullifier] }))
-        throw new Error("Its note was already taken out to the launch's escrow: send it again to get the refund, or take it out.");
-      save((b) => ({ ...b, pending: b.pending.filter((y) => y.escrow !== x.escrow) }));
-      setStatus("Dropped. Its note never left your private balance.");
+  const bringBack = (k: number) =>
+    run("Bringing it back", async () => {
+      const got = await reclaimLaunchAddress(p!.core, p!.priv, k, 0n, setStatus);
+      setStatus(`${fmt(got)} HYPE is back in your private balance.`);
     });
 
   const ready = !!p;
@@ -460,7 +445,7 @@ export function MontraPage() {
               {!ready ? "Connect" : busy ? "Working…" : `Launch ${symbol || "token"} privately`}
             </button>
             <div className="seen-below">
-              <div className="kv seen-row"><span>Others see</span><span>Cloak's launcher launched {symbol || "the token"}, its dev buy going to a fresh address, its creator fees to a fee box.</span></div>
+              <div className="kv seen-row"><span>Others see</span><span>Cloak's launcher launched {symbol || "the token"}, sent from a fresh address that holds its dev buy, its creator fees going to a fee box.</span></div>
               <div className="kv seen-row"><span>Hidden</span><span>Your wallet, and that the fees and the dev buy are yours.</span></div>
             </div>
           </div>
@@ -506,7 +491,7 @@ export function MontraPage() {
             <h2 style={{ margin: 0 }}>Private trading</h2>
             <p className="muted small">
               Buying, selling and holding Montra tokens privately is paused while launches move to Cloak's launcher. It comes back with private
-              trading. Your dev buys wait at their dev addresses, which come from your private account like everything else here.
+              trading. Your dev buys wait at their launch addresses, which come from your private account like everything else here.
             </p>
           </div>
         </div>
@@ -536,7 +521,7 @@ export function MontraPage() {
             <div><dt>Creator on chain</dt><dd>Cloak's launcher, shared by every private launch</dd></div>
             <div><dt>Your wallet</dt><dd>Appears nowhere in it</dd></div>
             <div><dt>Fees go to</dt><dd>Its fee box, then a receive address of your private account, then your private balance</dd></div>
-            <div><dt>Dev buy</dt><dd>At <a href={EXPLORER + justLaunched.dev} target="_blank" rel="noreferrer"><code>{short(justLaunched.dev)}</code></a>, an address from your private account</dd></div>
+            <div><dt>Launch address</dt><dd> <a href={EXPLORER + justLaunched.dev} target="_blank" rel="noreferrer"><code>{short(justLaunched.dev)}</code></a>: sent the launch and holds the dev buy; made from your private account</dd></div>
           </dl>
         </section>
       )}
@@ -587,7 +572,7 @@ export function MontraPage() {
                   </div>
                   <span className="muted small">
                     Fee box <a href={EXPLORER + l.box} target="_blank" rel="noreferrer"><code>{short(l.box)}</code></a> · pays{" "}
-                    <a href={EXPLORER + l.destination} target="_blank" rel="noreferrer"><code>{short(l.destination)}</code></a> · dev address{" "}
+                    <a href={EXPLORER + l.destination} target="_blank" rel="noreferrer"><code>{short(l.destination)}</code></a> · launch address{" "}
                     <a href={EXPLORER + l.dev} target="_blank" rel="noreferrer"><code>{short(l.dev)}</code></a>
                   </span>
                 </div>
@@ -595,24 +580,15 @@ export function MontraPage() {
             );
           })}
 
-          {book.pending.length > 0 && (
+          {unfinished && (
             <>
               <h2 style={{ marginTop: 18 }}>Unfinished</h2>
               <p className="muted small">
-                Launches that were proved but didn't land. Send one again: it launches, or, if its note already left your balance on its own, puts
-                the note back. If even that can't land, take its HYPE out to an address of your choice.
+                A launch was paid for but didn't go through: {fmt(unfinished.amount, 6)} HYPE waits at your next launch address
+                (<a href={EXPLORER + devAccount(p!.core, unfinished.k).address} target="_blank" rel="noreferrer"><code>{short(devAccount(p!.core, unfinished.k).address)}</code></a>),
+                which only your private account controls. Your next launch uses it; or bring it back into your private balance.
               </p>
-              {book.pending.map((x) => (
-                <div key={x.escrow} className="seat row" style={{ flexWrap: "wrap", gap: 8 }}>
-                  <span>Launch #{x.k} · {fmt(x.key.amount, 6)} HYPE</span>
-                  <span style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button className="btn small" disabled={busy} onClick={() => retryPending(x)}>Send again</button>
-                    <button className="btn small" disabled={busy} onClick={() => dropPending(x)}>Drop</button>
-                    <input className="input" style={{ marginTop: 0, width: 200 }} placeholder="0x… to take it out" value={exitTo[x.escrow] ?? ""} onChange={(e) => setExitTo({ ...exitTo, [x.escrow]: e.target.value.trim() })} />
-                    <button className="btn small" disabled={busy} onClick={() => exitPending(x)}>Take out</button>
-                  </span>
-                </div>
-              ))}
+              <button className="btn small" disabled={busy} onClick={() => bringBack(unfinished.k)}>Bring it back</button>
             </>
           )}
         </div>
@@ -623,11 +599,11 @@ export function MontraPage() {
         <ol>
           <li><b>Connect</b> and sign once. It opens your private account; no transaction, no gas.</li>
           <li><b>Shield</b> HYPE into your private balance, ideally well before you launch. This is the one public step.</li>
-          <li><b>Launch.</b> One private note pays Montra's launch fee and your dev buy, in one transaction Cloak's relay sends. Cloak's launcher is the creator on chain, for every private launch alike, so a launch names no one.</li>
+          <li><b>Launch.</b> One private note is cashed out to a fresh address made for this launch from your private account; that address calls Cloak's launcher, paying Montra's launch fee, your dev buy and its own gas. Cloak's launcher is the creator on chain, for every private launch alike, so a launch names no one.</li>
           <li><b>Your fees</b> go to the launch's fee box: permanent, owned by no one, and able to pay only a receive address of your private account, which shields what arrives. Claiming pays its own gas from the fees.</li>
-          <li><b>Your dev buy</b> goes to a fresh address of this launch, made from your private account.</li>
-          <li><b>If something goes wrong,</b> a launch that can't happen puts your note back in your private balance. A fee box can be pointed at another of your receive addresses, signed by its key.</li>
-          <li><b>New device?</b> Connect with the same wallet: your launches, fee boxes and dev addresses are found again from the chain.</li>
+          <li><b>Your dev buy</b> stays at that launch address, with a little HYPE for gas. It also sends your fee claims, and the fee box pays its gas back.</li>
+          <li><b>If something goes wrong,</b> a launch that doesn't go through leaves its HYPE at the launch address: your next launch uses it, or bring it back into your private balance. A fee box can be pointed at another of your receive addresses, signed by its key.</li>
+          <li><b>New device?</b> Connect with the same wallet: your launches, fee boxes and launch addresses are found again from the chain.</li>
         </ol>
         <p className="muted small">Receive addresses for fee boxes start at index {FEE_ROUTE_BASE.toLocaleString()}.</p>
       </div>
