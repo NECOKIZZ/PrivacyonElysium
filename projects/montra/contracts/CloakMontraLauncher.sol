@@ -83,6 +83,10 @@ interface ILauncherVault {
  * refund note, made beforehand. If that can't land (the vault's deposit limit is full), exit() sends the escrow's money
  * to an address the one-time exit key signs for.
  *
+ * launchDirect() is the same launch paid by its caller: a launch's own address, funded by an ordinary cash out from
+ * the vault, sends it and pays its own gas, so no relay has to know this contract. The first buy and the change go back
+ * to the caller. launch() is for a relay that runs the whole thing from the proof in one call (our own keeper, later).
+ *
  * Guards: a launch runs only while Montra's registry still names the factory this launcher was deployed with; no
  * permit; configId 0; the route may not name this contract or zero; a note pays in HYPE, so a launch paired with a
  * token has no first buy. No owner, no admin, no upgrade. Holds nothing between calls.
@@ -247,6 +251,24 @@ contract CloakMontraLauncher is IEscrowPayee {
         uint256 bought = IMontraToken(token).balanceOf(address(this));
         if (bought > 0 && !IMontraToken(token).transfer(to, bought)) revert PayFailed();
         _pay(b.destination, address(this).balance);
+    }
+
+    /**
+     * Launch `p` on Montra (terms `c`) paid by the caller: the same launch, fee box and checks as `launch`, for a sender
+     * that holds the HYPE itself (a launch's own address, funded by a cash out from the vault). The first buy's tokens
+     * and any HYPE left over go back to the caller.
+     */
+    function launchDirect(IMontraFactory.LaunchParams calldata p, IMontraFactory.Choice calldata c, Box calldata b, bytes calldata suffix)
+        external
+        payable
+        nonReentrant
+        returns (address token, bytes32 poolId, address box)
+    {
+        _check(p, c, b, msg.sender);
+        (token, poolId, box) = _launch(p, c, b, address(this).balance, suffix);
+        uint256 bought = IMontraToken(token).balanceOf(address(this));
+        if (bought > 0 && !IMontraToken(token).transfer(msg.sender, bought)) revert PayFailed();
+        _pay(msg.sender, address(this).balance);
     }
 
     /**
