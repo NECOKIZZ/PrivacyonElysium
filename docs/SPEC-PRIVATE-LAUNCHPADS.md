@@ -221,6 +221,24 @@ A launchpad missing 2 can still be traded privately, just not launched on privat
 5. That the mainnet CloakGloamBids is the CloakBids.sol we read (bytecode check).
 6. Brew: which launchpad, its contracts, and whether it meets section 8.
 
+### 9.1 Answered by the fork proof (test/ascend-probe.fork.ts, 17 checks, 18 Dec 2026)
+
+- **Ascend's launch call** (`0x01c2cec9` on the EscrowFactory, confirmed by Ascend): Ascend's `LaunchParams`, then
+  `(address feeRecipient, address devBuyTo, uint256, uint256, address ruleSet, int24 startTick)`, then 192 bytes of
+  metadata (`ascend.metadata.v1` and an IPFS link). It decodes and re-encodes byte for byte.
+- **First address = the CreatorEscrow's `recipient`** (creator fees); **second = where the dev-buy tokens go**; the
+  payer (the caller, who approves the quote) is neither. So a shared launcher can pay and name a fee box and a seat.
+- **A contract can be the recipient.** The fee box works.
+- **Claims are open to anyone and always pay the recipient** (`claim(recipient)`, in WHYPE); claiming to anyone else
+  pays nothing. In the test the escrow's claimable share was 10% of the pool's fees at that stage (the rest is split by
+  the rule set). The fee box must unwrap WHYPE before the receive address shields it.
+- **One draft swap contract trades both launchpads** straight through the PoolManager, native HYPE in and out: Ascend
+  buy 249k gas, sell 174k; Montra buy 145k, sell 132k.
+- **A seat trades from a private balance with our keeper sending**: a real post-quantum note opened a seat, the seat
+  bought and sold an Ascend token through the router, and `finish` put the HYPE back as notes. The user's wallet sent
+  one transaction (the shield). Cloak's relay was not used.
+- Still open: the HYPE/USDC route (USDC-quoted Ascend tokens), the receive-address fallback for tokens, Brew.
+
 ## 10. Phases
 
 1. **Fork proof.** Answer section 9; trade one Montra and one Ascend token from a seat through a TradeRouter draft,

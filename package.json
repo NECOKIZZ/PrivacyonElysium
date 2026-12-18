@@ -17,13 +17,14 @@
     "test:pantheon:stress": "NODE_USE_ENV_PROXY=1 tsx test/pantheon-stress.fork.ts",
     "test:hyperflow": "NODE_USE_ENV_PROXY=1 tsx test/hyperflow.fork.ts",
     "test:montra:launcher": "NODE_USE_ENV_PROXY=1 tsx test/montra-launcher.fork.ts",
-    "build:launcher": "node scripts/build-feebox.mjs"
+    "build:launcher": "node scripts/build-feebox.mjs",
+    "test:ascend:probe": "NODE_USE_ENV_PROXY=1 tsx test/ascend-probe.fork.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "hardhat": "3.21.2",
     "tsx": "4.19.2",
-    "typescript": "5.6.3",
-    "hardhat": "3.21.2"
+    "typescript": "5.6.3"
   },
   "license": "MIT"
 }
