@@ -253,7 +253,7 @@ try {
   check(rescued === b4.got && rescue.address.toLowerCase() === left.seat.key.fallbackTo.toLowerCase(), `${formatEther(rescued)} ${M.symbol} at the rescue address, the seat's own fallback`);
   check(rescueAccount(B.cores[0] as GloamCore, fallbackIndex(left.seat.key.nullifier)).address === rescue.address, "a new device derives the same rescue key");
   const hR = await privately(HYPE);
-  const fr = await sellFromRescue(B as never, setup, left, say);
+  const fr = await sellFromRescue(B as never, setup, left, {}, say);
   check((await bal(M.token, rescue.address)) === 0n && (await privately(HYPE)) > hR, `sold from the rescue address by a new device: ${formatEther(fr.sold)} ${M.symbol}, +${formatEther((await privately(HYPE)) - hR)} HYPE private (after its gas cash out)`);
 
   // ── 9. Alice's wallet ──

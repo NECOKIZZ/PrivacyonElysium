@@ -20,7 +20,7 @@ import {
 } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { GloamCore } from "@cloakely/sdk";
-import { HYPE, collectAsset, exitFeeBps, grossFor, vaultTakes, type Status } from "@privacy-for-elysium/eloscape";
+import { HYPE, collectAsset, exitFeeBps, grossFor, recoverCollected, vaultTakes, type Status } from "@privacy-for-elysium/eloscape";
 import build from "./contracts.json";
 import type { PadLaunch, PadName } from "./types.js";
 
@@ -392,6 +392,19 @@ export async function recoverLaunches(pub: PublicClient, core: GloamCore, launch
     else miss++;
   }
   return out;
+}
+
+/**
+ * Rebuild the notes of token fee sweeps whose sealed memo never went out (a device lost mid-sweep), for each launch
+ * paid in a token: from its receive addresses (its own and its repoints) and the chain alone. Returns how many.
+ */
+export async function recoverFeeSweeps(core: GloamCore, acct: LaunchAccount, launches: PrivateLaunch[]): Promise<number> {
+  let found = 0;
+  for (const l of launches) {
+    if (isHype(l.feeAsset)) continue;
+    for (let j = 0; j <= REPOINTS_TRIED; j++) found += await recoverCollected(acct, routeIndex(core, l.k, j), [l.feeAsset]);
+  }
+  return found;
 }
 
 /** The next unused k: after every launch and every launch address holding money. */

@@ -29,7 +29,7 @@ import {
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { GloamCore } from "@cloakely/sdk";
 import {
-  HYPE, PRIVACY, UNISWAP, arrivedOf, collectAsset, exitAfterFor, exitFeeBps, fallbackIndex, grossFor, openSeat, recoverSeats, returnSeat, seatCall,
+  HYPE, PRIVACY, UNISWAP, arrivedOf, collectAsset, recoverCollected, exitAfterFor, exitFeeBps, fallbackIndex, grossFor, openSeat, recoverSeats, returnSeat, seatCall,
   vaultTakes, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status,
 } from "@privacy-for-elysium/eloscape";
 import { PAD_ABI, montraPool, montraRouter } from "./pads.js";
@@ -95,7 +95,8 @@ export interface Hop {
 
 /** A token and how to trade it from the private balance. */
 export interface Market {
-  pad: "montra" | "ascend";
+  /** "unknown": a token recovery found whose market can't be read right now (no route: it can be moved, not traded). */
+  pad: "montra" | "ascend" | "unknown";
   token: Address;
   symbol: string;
   decimals: number;
@@ -189,6 +190,8 @@ export interface Order {
 /** The router order for a buy (the pairing in, the token out) or a sale (the token in, the pairing out). */
 export function orderFor(m: Market, side: "buy" | "sell", amountIn: bigint, o: { minOut?: bigint; deadline?: bigint; tip?: bigint; tipTo?: Address } = {}): Order {
   const hype = isHype(m.pay);
+  if (o.tip && (!o.tipTo || lc(o.tipTo) === lc(zeroAddress))) throw new Error("A tip needs someone to go to.");
+  if (!(side === "buy" ? m.buy : m.sell).length) throw new Error(`${m.symbol || "This token"} can't be traded right now: its market couldn't be read.`);
   return {
     route: side === "buy" ? m.buy : m.sell,
     amountIn,
@@ -240,6 +243,33 @@ export async function quote(pub: PublicClient, router: Address, m: Market, side:
 }
 
 const less = (x: bigint, bps: number) => (x * BigInt(10_000 - bps)) / 10_000n;
+
+/** Slippage up to 50%, in whole basis points. */
+function slipOf(bps: number | undefined): number {
+  const v = bps ?? 300;
+  if (!Number.isInteger(v) || v < 0 || v > 5_000) throw new Error("Slippage must be between 0% and 50%.");
+  return v;
+}
+
+/** The quote the trader saw and confirmed: `out` for `amountIn`. */
+export interface Quoted {
+  amountIn: bigint;
+  out: bigint;
+}
+
+/**
+ * The least an order may bring. Measured from the quote the trader confirmed (scaled to the amount really traded,
+ * which errs in the trader's favour on a curve), not only from the price at the moment of sending: someone who moves
+ * the pool between the quote and the trade can't move the bound with it. Refuses before sending when the price has
+ * already moved past the slippage.
+ */
+export function minOutFor(expect: bigint, amountIn: bigint, slippageBps: number, quoted?: Quoted): bigint {
+  const floor = less(expect, slippageBps);
+  if (!quoted || quoted.amountIn <= 0n || quoted.out <= 0n) return floor;
+  const want = less((quoted.out * amountIn) / quoted.amountIn, slippageBps);
+  if (expect < want) throw new Error("The price moved more than your slippage since your quote. Check the new price and try again.");
+  return want > floor ? want : floor;
+}
 /** Ten minutes from the chain's own clock (not the device's, which may be off). */
 const deadlineOf = async (pub: PublicClient) => (await pub.getBlock()).timestamp + 600n;
 
@@ -313,7 +343,7 @@ export async function buyPrivately(
   acct: TradeAccount,
   s: TradeSetup,
   m: Market,
-  p: { amount: bigint; slippageBps?: number; days?: SeatDays },
+  p: { amount: bigint; slippageBps?: number; days?: SeatDays; quoted?: Quoted },
   onStatus: Status = () => {},
 ): Promise<{ position: Position; got: bigint; txs: Hex[] }> {
   const core = coreOf(acct);
@@ -321,7 +351,10 @@ export async function buyPrivately(
   // only what the vault takes back: a sale's proceeds must be able to come home
   if (!(await vaultTakes(pub, m.pay))) throw new Error(`Gloam's vault doesn't take ${m.paySymbol} back right now, so ${m.symbol} can't be bought privately.`);
   const exclude = new Set<bigint>();
-  const slip = p.slippageBps ?? 300;
+  const slip = slipOf(p.slippageBps);
+  if (p.amount <= 0n) throw new Error("Nothing to buy with.");
+  // the price is checked against the confirmed quote before any money moves, and again just before the swap
+  if (p.quoted) minOutFor(await quote(pub, s.router, m, "buy", p.amount), p.amount, slip, p.quoted);
   const tip = s.keeper?.tip ?? 0n;
   const txs: Hex[] = [];
   let seat: Seat;
@@ -351,7 +384,7 @@ export async function buyPrivately(
   // a token-pair buy tips from the key note's HYPE (msg.value), a HYPE buy from the HYPE it spends
   const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline: await deadlineOf(pub) });
   const expect = await simulateOrder(pub, s.router, o, seat.account);
-  const call = swapCall({ ...o, minOut: less(expect, slip) });
+  const call = swapCall({ ...o, minOut: minOutFor(expect, amountIn, slip, p.quoted) });
   txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
   const got = await tokenBalance(pub, m.token, seat.account);
   return { position: { seat, market: m }, got, txs };
@@ -373,14 +406,17 @@ export async function sellPrivately(
   acct: TradeAccount,
   s: TradeSetup,
   pos: Position,
-  p: { shareBps?: number; slippageBps?: number } = {},
+  p: { shareBps?: number; slippageBps?: number; quoted?: Quoted } = {},
   onStatus: Status = () => {},
 ): Promise<{ sold: bigint; got: bigint; txs: Hex[] }> {
   const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const { seat, market: m } = pos;
+  const share = p.shareBps ?? 10_000;
+  if (!Number.isInteger(share) || share < 1 || share > 10_000) throw new Error("Sell between 0.01% and 100% of a holding.");
+  const slip = slipOf(p.slippageBps);
   const held = await tokenBalance(pub, m.token, seat.account);
-  const sold = (held * BigInt(p.shareBps ?? 10_000)) / 10_000n;
+  const sold = (held * BigInt(share)) / 10_000n;
   if (sold === 0n) throw new Error("Nothing to sell.");
   const txs: Hex[] = [];
   const allowance = (await pub.readContract({ address: m.token, abi: ERC20, functionName: "allowance", args: [seat.account, s.router] })) as bigint;
@@ -391,7 +427,7 @@ export async function sellPrivately(
   const useTip = isHype(m.pay) ? tip : tip > 0n && (await pub.getBalance({ address: seat.account })) >= tip ? tip : 0n;
   const o = orderFor(m, "sell", sold, { tip: useTip, tipTo: s.keeper?.address, deadline: await deadlineOf(pub) });
   const expect = await simulateOrder(pub, s.router, o, seat.account);
-  const call = swapCall({ ...o, minOut: less(expect, p.slippageBps ?? 300) });
+  const call = swapCall({ ...o, minOut: minOutFor(expect, sold, slip, p.quoted) });
   const before = await payBalance(pub, m.pay, seat.account);
   txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
   const got = (await payBalance(pub, m.pay, seat.account)) - before;
@@ -451,66 +487,136 @@ export interface FoundPosition extends Position {
   expired: boolean;
   /** Tokens already at the rescue address. */
   rescued: bigint;
+  /** HYPE and the pairing at the rescue address (a timed-out seat's leftovers): sellFromRescue brings them home. */
+  rescuedHype: bigint;
+  rescuedPay: bigint;
+  /** False when the token's market couldn't be read now (a node error, or its pairing closed in the vault for now). */
+  known: boolean;
+}
+
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const word = (a: Address) => `0x${a.slice(2).toLowerCase().padStart(64, "0")}` as Hex;
+
+/** Every ERC20 that ever reached `who` (bought, or moved in by a roll-over), from the chain's Transfer logs, in chunks. */
+async function tokensReceived(pub: PublicClient, who: Address, fromBlock: bigint, chunk: bigint): Promise<Address[]> {
+  const head = await pub.getBlockNumber();
+  const seen = new Set<string>();
+  for (let from = fromBlock; from <= head; from += chunk) {
+    const to = from + chunk - 1n > head ? head : from + chunk - 1n;
+    const logs = (await pub.request({
+      method: "eth_getLogs",
+      params: [{ topics: [TRANSFER_TOPIC, null, word(who)], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
+    } as never)) as { address: Address; topics: Hex[] }[];
+    // ERC20 Transfer has 3 topics (an NFT's has 4)
+    for (const l of logs) if (l.topics.length === 3) seen.add(lc(l.address));
+  }
+  return [...seen] as Address[];
+}
+
+/** A market for a token whose route can't be read now: it can be moved home or rescued, not traded. */
+function unknownMarket(token: Address, symbol: string, pay: Address): Market {
+  const [paySymbol, payDecimals] = PAY_META[lc(pay)] ?? ["HYPE", 18];
+  return { pad: "unknown", token, symbol, decimals: 18, pay, paySymbol, payDecimals, wrapper: zeroAddress, buy: [], sell: [] };
 }
 
 /**
  * Every holding of this private account, found from the chain alone: its trading seats (recoverSeats, labelled with
- * the router, fallbacks at the rescue addresses), each with the token its first swap bought and what's left to do.
- * Seats that hold nothing and have nothing waiting are left out.
+ * each router it ever used: the current one and any before it), and in each, every token that reached it by the
+ * chain's own Transfer logs (bought there, or moved in by a roll-over). A seat holding nothing, with nothing waiting
+ * and nothing at its rescue address, is left out; a seat whose token's market can't be read now is kept (known: false).
  */
-export async function recoverPositions(acct: TradeAccount, router: Address, o: { logChunk?: bigint; onStatus?: Status } = {}): Promise<FoundPosition[]> {
+export async function recoverPositions(acct: TradeAccount, routers: Address | Address[], o: { logChunk?: bigint; onStatus?: Status } = {}): Promise<FoundPosition[]> {
   const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
-  const seats: FoundSeat[] = await recoverSeats(core, { labels: [router], receiveAddress: (n) => rescueAddress(core, n), logChunk: o.logChunk, onStatus: o.onStatus });
-  const now = (await pub.getBlock()).timestamp;
+  const labels = Array.isArray(routers) ? routers : [routers];
+  const chunk = o.logChunk ?? 5_000_000n;
+  const seats: FoundSeat[] = await recoverSeats(core, { labels, receiveAddress: (n) => rescueAddress(core, n), logChunk: o.logChunk, onStatus: o.onStatus });
+  const [now, gp] = await Promise.all([pub.getBlock().then((b) => b.timestamp), pub.getGasPrice()]);
+  // HYPE at a rescue address below this is only its leftover gas
+  const dust = gp * 2n * 100_000n;
+  const pays = PAY_ASSETS.filter((a) => !isHype(a)).map(lc);
   const out: FoundPosition[] = [];
   for (const seat of seats) {
-    const logs = await pub.getContractEvents({ address: router, abi: ROUTER_ABI, eventName: "Swapped", args: { caller: seat.account }, fromBlock: seat.openedBlock } as never);
-    const first = logs[0] as unknown as { args: { tokenOut: Address } } | undefined;
     const rescue = seatRescue(core, seat).address;
-    let market: Market | null = null;
-    if (first) market = await findMarket(pub, first.args.tokenOut).catch(() => null);
-    else {
-      // opened but never traded (cut off before the buy): bring back whatever reached it
-      const pay = (await Promise.all(PAY_ASSETS.filter((a) => !isHype(a)).map(async (a) => ((await tokenBalance(pub, a, seat.account)) > 0n ? a : null)))).find(Boolean) ?? HYPE;
-      market = { pad: "montra", token: HYPE, symbol: "", decimals: 18, pay, paySymbol: PAY_META[lc(pay)][0], payDecimals: PAY_META[lc(pay)][1], wrapper: zeroAddress, buy: [], sell: [] };
-    }
-    if (!market) continue;
-    const tokens = isHype(market.token) ? 0n : await tokenBalance(pub, market.token, seat.account);
-    const rescued = isHype(market.token) ? 0n : await tokenBalance(pub, market.token, rescue);
     const home = await acct.receiveAddress(saleReceiveIndex(seat.key.nullifier));
-    const waitingAt = (await pub.getBalance({ address: home })) + (isHype(market.pay) ? 0n : await tokenBalance(pub, market.pay, home));
-    const idle = (await pub.getBalance({ address: seat.account })) + (isHype(market.pay) ? 0n : await tokenBalance(pub, market.pay, seat.account));
-    const waiting = waitingAt > 0n || (tokens === 0n && idle > 0n);
-    if (tokens === 0n && !waiting && rescued === 0n) continue;
-    out.push({ seat, market, tokens, waiting, expired: now > seat.key.exitAfter, rescued });
+    const received = await tokensReceived(pub, seat.account, seat.openedBlock, chunk);
+    const traded = received.filter((t) => !pays.includes(lc(t)) && lc(t) !== lc(ASCEND.whype));
+    const payIn = (received.find((t) => pays.includes(lc(t))) as Address | undefined) ?? HYPE;
+    const expired = now > seat.key.exitAfter;
+    // a token sweep from this seat's receive address whose memo never went out (a device lost mid-sweep): rebuilt here
+    if (!isHype(payIn)) await recoverCollected(acct, saleReceiveIndex(seat.key.nullifier), [payIn], seat.openedBlock).catch(() => 0);
+    const base = async (market: Market, known: boolean) => {
+      const pay = market.pay;
+      const [tokens, rescued, rescuedHype, rescuedPay, atHome, idle] = await Promise.all([
+        isHype(market.token) ? 0n : tokenBalance(pub, market.token, seat.account),
+        isHype(market.token) ? 0n : tokenBalance(pub, market.token, rescue),
+        pub.getBalance({ address: rescue }),
+        isHype(pay) ? 0n : tokenBalance(pub, pay, rescue),
+        Promise.all([pub.getBalance({ address: home }), isHype(pay) ? 0n : tokenBalance(pub, pay, home)]).then(([a, b]) => a + b),
+        Promise.all([pub.getBalance({ address: seat.account }), isHype(pay) ? 0n : tokenBalance(pub, pay, seat.account)]).then(([a, b]) => a + b),
+      ]);
+      return { seat, market, tokens, rescued, rescuedHype: rescuedHype > dust ? rescuedHype : 0n, rescuedPay, known, expired, waiting: atHome > 0n || (tokens === 0n && idle > 0n) };
+    };
+    const found: FoundPosition[] = [];
+    const markets: { market: Market; known: boolean }[] = [];
+    for (const token of traded) {
+      try {
+        markets.push({ market: await findMarket(pub, token), known: true });
+      } catch {
+        // never drop a holding because its market can't be read now: keep it, untradable until it can
+        const symbol = await pub.readContract({ address: token, abi: ERC20, functionName: "symbol" }).catch(() => "");
+        markets.push({ market: unknownMarket(token, symbol as string, payIn), known: false });
+      }
+    }
+    for (const { market, known } of markets) {
+      const f = await base(market, known);
+      if (f.tokens > 0n || f.rescued > 0n) found.push(f);
+    }
+    if (!found.length) {
+      // nothing bought is left: what's left is the pairing or HYPE (a sale cut off, a buy cut off, or a timed-out
+      // seat), shown under the token it last traded when there is one
+      const last = markets[markets.length - 1];
+      const f = await base(last?.market ?? unknownMarket(HYPE, "", payIn), last?.known ?? true);
+      if (f.waiting || f.rescuedHype > 0n || f.rescuedPay > 0n) found.push(f);
+    }
+    out.push(...found);
   }
   return out;
 }
 
 /**
  * After a seat's timeout, if it was never rolled over: its token and pairing go to its rescue address. Anyone may send
- * this; the keeper does. Then sellFromRescue sells from there.
+ * this; the keeper does. Then sellFromRescue sells from there. `also`: other tokens in the same seat.
  */
-export async function rescueAfterTimeout(acct: TradeAccount, pos: Position): Promise<{ tx: Hex; rescue: PrivateKeyAccount }> {
+export async function rescueAfterTimeout(acct: TradeAccount, pos: Position, also: Address[] = []): Promise<{ tx: Hex; rescue: PrivateKeyAccount }> {
   const core = coreOf(acct);
-  const tokens = [pos.market.token, ...(isHype(pos.market.pay) ? [] : [pos.market.pay])].filter((t) => !isHype(t));
+  const tokens = [...new Set([pos.market.token, pos.market.pay, ...also].map(lc))].filter((t) => !isHype(t as Address)) as Address[];
   const tx = await core.config.submit({ kind: "escrow", to: pos.seat.bids, data: encodeFunctionData({ abi: BIDS_TIMEOUT, functionName: "exitAfterTimeout", args: [pos.seat.key as never, tokens] }) });
   return { tx, rescue: seatRescue(core, pos.seat) };
 }
 
 /**
  * The way out for a holding pushed to its rescue address: the rescue key (from the private account) sells the token
- * through the router and sends the proceeds to the seat's receive address, which shields them. The rescue address
- * needs a little HYPE for gas: cashed out to it from the private balance when it has none. This address is public
- * and unlinked, like the seat; it is never shown to the trader.
+ * through the router (when its market can be read) and sends the proceeds, the pairing and the HYPE to the seat's
+ * receive address, which shields them. With no token there (a seat that held only HYPE or its pairing), it only
+ * sweeps. The rescue address needs a little HYPE for gas: cashed out to it from the private balance when it has none.
+ * This address is public and unlinked, like the seat; it is never shown to the trader.
  */
-export async function sellFromRescue(acct: TradeAccount, s: TradeSetup, pos: Position, onStatus: Status = () => {}): Promise<{ sold: bigint; collected: boolean }> {
+export async function sellFromRescue(
+  acct: TradeAccount,
+  s: TradeSetup,
+  pos: Position,
+  p: { slippageBps?: number; quoted?: Quoted } = {},
+  onStatus: Status = () => {},
+): Promise<{ sold: bigint; unsold: bigint; collected: boolean }> {
   const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const rescue = seatRescue(core, pos.seat);
+  const m = pos.market;
+  const held = isHype(m.token) ? 0n : await tokenBalance(pub, m.token, rescue.address);
+  const canSell = held > 0n && m.sell.length > 0;
   const gp = await pub.getGasPrice();
-  const need = gp * 2n * 900_000n;
+  const need = gp * 2n * (canSell ? 900_000n : 150_000n);
   const have = await pub.getBalance({ address: rescue.address });
   if (have < need) {
     onStatus("Sending the rescue address a little HYPE for gas");
@@ -523,16 +629,15 @@ export async function sellFromRescue(acct: TradeAccount, s: TradeSetup, pos: Pos
     const rc = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
     if (rc.status !== "success") throw new Error(`The rescue step failed (${hash}).`);
   };
-  const m = pos.market;
-  const sold = await tokenBalance(pub, m.token, rescue.address);
-  const home = homeRoute(acct, pos.seat, m.pay);
-  const r = await home();
-  if (sold > 0n) {
+  const r = await homeRoute(acct, pos.seat, m.pay)();
+  let sold = 0n;
+  if (canSell) {
     onStatus(`Selling ${m.symbol} from the rescue address`);
-    await send(m.token, encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, sold] }));
-    const o = orderFor(m, "sell", sold, { deadline: await deadlineOf(pub) });
+    await send(m.token, encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, held] }));
+    const o = orderFor(m, "sell", held, { deadline: await deadlineOf(pub) });
     const expect = await simulateOrder(pub, s.router, o, rescue.address);
-    await send(s.router, swapCall({ ...o, minOut: less(expect, 300) }).data);
+    await send(s.router, swapCall({ ...o, minOut: minOutFor(expect, held, slipOf(p.slippageBps), p.quoted) }).data);
+    sold = held;
   }
   // everything of the pairing, and the HYPE but its last gas, to the seat's receive address
   if (!isHype(m.pay)) {
@@ -543,7 +648,7 @@ export async function sellFromRescue(acct: TradeAccount, s: TradeSetup, pos: Pos
   if (left > 0n) await send(r.address, "0x", left);
   onStatus("Moving it into your private balance");
   await r.collect();
-  return { sold, collected: true };
+  return { sold, unsold: held - sold, collected: true };
 }
 
 // ── deploying the router ─────────────────────────────────────────────────────────────────────────────────────────

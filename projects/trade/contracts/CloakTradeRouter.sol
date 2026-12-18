@@ -71,6 +71,7 @@ contract CloakTradeRouter {
 
     address private transient _caller;
 
+    /** amountIn is what the first pool took (less than the order's when it stopped at its price limit; the rest was refunded). */
     event Swapped(address indexed caller, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 tip);
 
     error Expired();
@@ -83,6 +84,8 @@ contract CloakTradeRouter {
     error Busy();
     error PayFailed();
     error Refused();
+    error NoTipTo();
+    error BadAmount(uint256 hop);
 
     constructor(IPoolManager pm) {
         poolManager = pm;
@@ -107,11 +110,17 @@ contract CloakTradeRouter {
         }
         if (o.nativeIn && cin != address(0) && cin != o.wrapper) revert NotWrapped();
         if (o.nativeOut && cout != address(0) && cout != o.wrapper) revert NotWrapped();
+        // a native end is paid and paid out natively, never by accident
+        if (cin == address(0) && !o.nativeIn) revert NotWrapped();
+        if (cout == address(0) && !o.nativeOut) revert NotWrapped();
+        // a tip goes somewhere: never burned at address zero
+        if (o.tip > 0 && o.tipTo == address(0)) revert NoTipTo();
         // what msg.value must be: the input when it's native, plus the tip unless a native output pays it
         uint256 needed = (o.nativeIn ? o.amountIn : 0) + (o.nativeOut ? 0 : o.tip);
         if (msg.value != needed) revert BadValue(msg.value, needed);
 
-        out = abi.decode(poolManager.unlock(abi.encode(o)), (uint256));
+        uint256 paid;
+        (out, paid) = abi.decode(poolManager.unlock(abi.encode(o)), (uint256, uint256));
 
         uint256 tip = o.tip;
         if (o.nativeOut) {
@@ -125,13 +134,14 @@ contract CloakTradeRouter {
         uint256 left = address(this).balance;
         if (left > 0) _payNative(msg.sender, left);
         _caller = address(0);
-        emit Swapped(msg.sender, o.nativeIn ? address(0) : cin, o.nativeOut ? address(0) : cout, o.amountIn, out, tip);
+        emit Swapped(msg.sender, o.nativeIn ? address(0) : cin, o.nativeOut ? address(0) : cout, paid, out, tip);
     }
 
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != address(poolManager) || _caller == address(0)) revert OnlyPoolManager();
         Order memory o = abi.decode(data, (Order));
         uint256 amount = o.amountIn;
+        if (amount == 0 || amount > uint256(type(int256).max)) revert BadAmount(0);
         uint256 paid;
         for (uint256 i = 0; i < o.route.length; i++) {
             Hop memory h = o.route[i];
@@ -144,6 +154,8 @@ contract CloakTradeRouter {
             int128 a1 = int128(d);
             int128 spent = h.zeroForOne ? a0 : a1;
             int128 got = h.zeroForOne ? a1 : a0;
+            // exact input: the pool takes (negative) and gives (positive); anything else is a hostile or broken hook
+            if (spent > 0 || got <= 0) revert BadAmount(i);
             if (i == 0) paid = uint256(int256(-spent));
             else if (uint256(int256(-spent)) != amount) revert BrokenRoute(i); // a hop took less than the last gave
             amount = uint256(int256(got));
@@ -167,7 +179,7 @@ contract CloakTradeRouter {
         poolManager.take(cout, address(this), amount);
         if (o.nativeOut && cout != address(0)) IWrapper(cout).withdraw(amount);
         // unspent native input stays here and goes back to the caller in swap()
-        return abi.encode(amount);
+        return abi.encode(amount, paid);
     }
 
     function _ends(Hop memory h) private pure returns (address cin, address cout) {

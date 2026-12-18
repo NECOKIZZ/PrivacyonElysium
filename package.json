@@ -26,6 +26,7 @@
     "test:launch:client": "NODE_USE_ENV_PROXY=1 tsx test/launch-client.fork.ts",
     "test:keeper-http": "tsx test/keeper-http.check.ts",
     "test:trade": "NODE_USE_ENV_PROXY=1 tsx test/trade.fork.ts",
+    "test:trade:recovery": "NODE_USE_ENV_PROXY=1 tsx test/trade-recovery.fork.ts",
     "keeper": "npm start -w services/keeper",
     "test:lost-device": "NODE_USE_ENV_PROXY=1 tsx test/lost-device.fork.ts"
   },

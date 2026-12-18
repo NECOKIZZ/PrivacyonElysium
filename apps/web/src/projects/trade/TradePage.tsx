@@ -229,7 +229,7 @@ export function TradePage() {
           console.warn("timeout exit:", e);
         });
       }
-      await sellFromRescue(acct!, SETUP!, pos, setStatus);
+      await sellFromRescue(acct!, SETUP!, pos, {}, setStatus);
       save((b) => ({ positions: b.positions.filter((x) => idOf(x) !== idOf(pos)) }));
       setStatus("Sold: it's in your private balance.");
     });

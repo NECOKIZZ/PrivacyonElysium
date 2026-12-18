@@ -55,7 +55,16 @@ before every buy.
 
 Quotes: a HYPE buy is simulated through our router; anything else uses Montra's router `quoteExactIn` hop by hop
 (it quotes any v4 pool; on the fork it matched our router's own result exactly on an Ascend pool). Before each real
-trade, the order is also simulated from the seat itself, and `minOut` is that minus the slippage (3% by default).
+trade, the order is also simulated from the seat itself. The bound is measured from the **quote the trader confirmed**
+(`quoted`, scaled to the amount really traded), not only from the price at that moment: `minOut` = the higher of the
+two, minus the slippage (3% by default, at most 50%). If the price has already moved past the slippage from the
+confirmed quote, the trade is refused before money moves (for a buy, before the seat is even opened). Someone who
+moves the pool between the quote and the trade can't drag the bound with it.
+
+The router refuses orders that would lose money by mistake: a tip with no recipient (it would be burned), a native
+first or last pool not paid or paid out natively, and a pool that takes or gives the wrong sign (a broken hook). Its
+`Swapped` event reports what the first pool really took (`paid`), which is less than the order's input when the pool
+stopped at its price limit and the rest was refunded.
 
 ### A.4 Holdings are seats
 
@@ -195,8 +204,8 @@ pays and receives plain HYPE. A USDC-paired Ascend token is bought with private 
   Trade's contracts").
 - **The safe is full for USDC.** The USDC from a sale waits in that locker's deposit slot, and the next sweep moves it
   in.
-- **The price moves while Alice is deciding.** Every trade is simulated just before it's sent, with a 3% limit; if the
-  price moved more, the trade refuses rather than filling badly.
+- **The price moves while Alice is deciding, or someone pushes it.** The price she confirmed is the reference: if the
+  trade would fill more than 3% worse than what she saw, it refuses rather than filling badly.
 
 ---
 
@@ -211,10 +220,12 @@ note that opened the seat:
 |---|---|
 | The private balance | The SDK re-reads the vault's sealed memos (unlock with no saved records). |
 | Which seats are trading seats | `recoverPositions(acct, router)`: `recoverSeats` lists the account's spent HYPE notes, finds their unshields in the vault's logs (`Unshield(nullifier, asset, to)`), and rebuilds each candidate key (label = router, fallback = that note's rescue address, the opening day ± 1 × the 6 lifetimes) until one gives exactly that address. |
-| Which token a seat holds | The router's `Swapped(caller = seat)` events: the first one's `tokenOut`. |
+| Which token a seat holds | Every ERC20 that ever reached the seat, from the chain's `Transfer(to = seat)` logs, read in chunks: bought there, or moved in by a roll-over (which has no swap of its own). A seat is never taken as "untraded" while it holds a token. Several routers can be scanned (`recoverPositions(acct, [router, oldRouter])`), so a redeployed router doesn't hide older holdings. |
+| A token whose market can't be read now | Kept, with `known: false` (a node error, or its pairing closed in the vault for now): it can be moved or rescued, and traded again once its market reads. |
 | A sale cut off half way | `waiting`: the pairing or HYPE idle in the seat, or waiting at its receive address. `bringHome` finishes it (safe to repeat). |
 | A seat opened but never traded | Found the same way; its HYPE (and any pairing) is brought home. |
-| A seat past its timeout | `expired`; `rescueAfterTimeout` pushes it to the rescue address, `sellFromRescue` sells from there and shields the proceeds. |
+| A seat past its timeout | `expired`; `rescueAfterTimeout` pushes it to the rescue address. What's there is counted (`rescued` tokens, `rescuedHype`, `rescuedPay`), and `sellFromRescue` sells the token if there is one, then sweeps the pairing and HYPE home. |
+| A token sweep whose sealed memo never went out (device lost mid-sweep) | A sweep's note is derived from the seed, the receive address, the asset and the number of earlier sweeps from that address; its amount is in the receive contract's own log. `recoverCollected` rebuilds it, and `recoverPositions` runs it for each seat's receive address (`recoverFeeSweeps` does the same for launches). |
 | The rescue key | `seatRescue(core, seat)`, from the note alone. |
 
 **Proved on forks:**
@@ -224,6 +235,10 @@ note that opened the seat:
 - `npm run test:trade` (sections 4 and 8). A new device finds a half-sold holding from the chain alone and rolls it
   over. A holding left past its timeout ends at the rescue address, and a new device derives the same rescue key and
   sells from there back into the private balance.
+- `npm run test:trade:recovery` (18 checks): the trading review's findings, each reproduced before its fix. A rolled-over
+  holding is found again as its token and survives bringHome; HYPE at a rescue address is found and swept home; a buy
+  refuses a price 10% worse than the confirmed quote before any money moves; a USDC sweep whose memo was lost is
+  rebuilt by a new device; the router refuses a tip with nowhere to go and a native pool paid as a token.
 
 ### C.2 In plain words
 
