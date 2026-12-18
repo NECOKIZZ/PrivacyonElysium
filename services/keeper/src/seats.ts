@@ -48,8 +48,11 @@ const PER_SEAT_DAY: Record<Fn, number> = { ownerCall: 60, finish: 8, exit: 4, ex
 const DAY_MS = 86_400_000;
 /** Gloam's vault: Unshield(bytes32 indexed nullifier, address indexed asset, address indexed to, uint256 amount). */
 const UNSHIELD_TOPIC = "0x30b76ac0da56cfe7d189cac50fddb8605587482a710e09bbf79ef47e5ef8c300" as Hex;
-/** A call to anything but the app's own contracts is a token's transfer or approve: well under this. */
-const OUTSIDE_GAS_CAP = 200_000n;
+/**
+ * A call to anything but the app's own contracts is a token's transfer or approve. Measured as the whole seat call
+ * (the escrow's signature check, and the seat account's creation on its first call), it stays well under this.
+ */
+const OUTSIDE_GAS_CAP = 600_000n;
 /** An exit names at most this many tokens (a seat holds its token and its pairing). */
 const MAX_EXIT_TOKENS = 4;
 /** Gas one staged part costs at most (a 24 KB data contract), for the reservation. */
