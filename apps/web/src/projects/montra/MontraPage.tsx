@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { formatEther, isAddress, parseEther, type Address, type WalletClient } from "viem";
+import { formatEther, formatUnits, isAddress, parseEther, type Address, type WalletClient } from "viem";
 import { fromJson, toJson } from "@cloakely/sdk";
 import {
   BOX_CLAIM_GAS, BUILDER_CODE, FEE_ROUTE_BASE, MONTRA_LAUNCHER, SUPPLY_CHOICES, claimFeeBox, devAccount, devBalance, feeBoxView, launchCost, launchPrivate, launchRows, launchTime,
-  nextLaunchIndex, reclaimLaunchAddress, recoverLaunches, tokenCard, type LaunchRow, type PrivateLaunch, type TokenMarket, type TokenProfile,
+  nextLaunchIndex, reclaimLaunchAddress, recoverLaunches, sellDevTokens, tokenCard, type LaunchRow, type PrivateLaunch, type TokenMarket, type TokenProfile,
 } from "@privacy-for-elysium/montra";
 import { Icon, ImagePicker, TokenSheet, num, uploadImage, uploadMetadata, useHypeUsd, type PickedImage } from "./tokenui";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
@@ -26,6 +26,19 @@ const fmt = (v: bigint, d = 4) => {
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const HYPE_ADDR = "0x0000000000000000000000000000000000000000";
 const SUPPLY_LABEL: Record<string, string> = { "1000000000": "1B", "10000000000": "10B", "100000000000": "100B", "1000000000000": "1T" };
+/** The pairings a launch can take: the ones Gloam's vault holds, so creator fees can come back private. */
+const PAIRS: Record<string, { symbol: string; decimals: number; icon?: string }> = {
+  [HYPE_ADDR]: { symbol: "HYPE", decimals: 18, icon: "/tokens/hype.svg" },
+  "0xe45a355d9e9cad2ad85f2d03e3ee3102a036acf0": { symbol: "KNTQ", decimals: 18 },
+  "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65": { symbol: "USDC", decimals: 6 },
+};
+const pairOf = (q?: string) => PAIRS[(q ?? HYPE_ADDR).toLowerCase()] ?? { symbol: "?", decimals: 18 };
+const fmtIn = (v: bigint, q?: string, d = 6) => {
+  const s = Number(formatUnits(v, pairOf(q).decimals));
+  return `${s === 0 ? "0" : s < 10 ** -d ? `<${10 ** -d}` : s.toLocaleString(undefined, { maximumFractionDigits: d })} ${pairOf(q).symbol}`;
+};
+/** HYPE left at a launch address above this is worth bringing back. */
+const RECLAIM_FLOOR = parseEther("0.005");
 const msg = (e: unknown) => (e instanceof Error ? e.message.split("\n")[0] : String(e));
 
 /** This device's record of the creator's launches (no secrets: every key comes from the private account). */
@@ -51,12 +64,13 @@ function montraBook(wallet: string) {
   };
 }
 
-type BoxView = { owed: bigint; inBox: bigint; waiting: bigint; dev: bigint };
+type BoxView = { owed: bigint; inBox: bigint; waiting: bigint; dev: bigint; hype: bigint };
 
 export function MontraPage() {
   const [wallet, setWallet] = useState<WalletClient | null>(null);
   const [p, setP] = useState<Private | null>(null);
   const [bal, setBal] = useState<bigint | null>(null);
+  const [tokBal, setTokBal] = useState<Record<string, bigint>>({});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -105,6 +119,7 @@ export function MontraPage() {
   const [snipe, setSnipe] = useState(0);
   const [supply, setSupply] = useState<bigint>(SUPPLY_CHOICES[0]);
   const [devBuy, setDevBuy] = useState("0.1");
+  const [pair, setPair] = useState<string>(HYPE_ADDR);
   const [holdersPct, setHoldersPct] = useState(0);
 
   const store = useMemo(() => (p ? montraBook(p.address) : null), [p]);
@@ -129,13 +144,19 @@ export function MontraPage() {
   const refresh = useCallback(async () => {
     if (!p || !store || !visible()) return;
     setBal(await privateHype(p.core).catch(() => null));
+    // creator fees of KNTQ and USDC launches arrive in those
+    setTokBal(Object.fromEntries(Object.keys(PAIRS).filter((a) => a !== HYPE_ADDR).map((a) => [a, p.core.ownNotes(a as Address).reduce((s, n) => s + n.amount, 0n)])));
     const b = store.load();
     setBook(b);
     publicClient.getGasPrice().then((gp) => setClaimFloor((gp * BOX_CLAIM_GAS * 3n) / 2n)).catch(() => {});
     const bv: typeof boxView = {};
     for (const l of b.launches) {
-      const [v, dev] = await Promise.all([feeBoxView(publicClient, l).catch(() => ({ owed: 0n, inBox: 0n, waiting: 0n })), devBalance(publicClient, l).catch(() => 0n)]);
-      bv[l.token] = { ...v, dev };
+      const [v, dev, hype] = await Promise.all([
+        feeBoxView(publicClient, l).catch(() => ({ owed: 0n, inBox: 0n, waiting: 0n })),
+        devBalance(publicClient, l).catch(() => 0n),
+        publicClient.getBalance({ address: l.dev }).catch(() => 0n),
+      ]);
+      bv[l.token] = { ...v, dev, hype };
     }
     setBoxView(bv);
     // a launch that was cashed out to but didn't go through: its HYPE waits at the next launch address
@@ -195,9 +216,15 @@ export function MontraPage() {
   const disconnect = () => (setP(null), setWallet(null), setBal(null), setBook({ launches: [] }), setUnfinished(null), setSheet(""));
 
   // ── launch ─────────────────────────────────────────────────────────────────
-  // HYPE pairings only: the private note pays in HYPE, so another pairing couldn't have a first buy
-  const pairRows = rows.filter((r) => r.quote.toLowerCase() === HYPE_ADDR);
+  // the pairings Gloam's vault holds (HYPE, KNTQ, USDC): launchRows lists only those. The launch is paid in HYPE either way.
+  const pairChoices = [...new Set(rows.map((r) => r.quote.toLowerCase()))].filter((q) => PAIRS[q]).sort((a, b) => Object.keys(PAIRS).indexOf(a) - Object.keys(PAIRS).indexOf(b));
+  const pairRows = rows.filter((r) => r.quote.toLowerCase() === pair);
+  const hypePair = pair === HYPE_ADDR;
   const feeChoices = [...new Set(pairRows.map((r) => r.totalFeePips / 10_000))].sort((a, b) => a - b);
+  useEffect(() => {
+    // a pairing may not offer the fee tier picked for another
+    if (feeChoices.length && !feeChoices.includes(feePct)) setFeePct(feeChoices[0]);
+  }, [pair, rows]); // eslint-disable-line react-hooks/exhaustive-deps
   const snipeChoices = [...new Set(pairRows.filter((r) => r.totalFeePips / 10_000 === feePct).map((r) => r.earlyBuyFeeWindow))].sort((a, b) => a - b);
   const row = pairRows.find((r) => r.totalFeePips / 10_000 === feePct && r.earlyBuyFeeWindow === snipe) ?? pairRows.find((r) => r.totalFeePips / 10_000 === feePct) ?? pairRows[0];
 
@@ -205,7 +232,7 @@ export function MontraPage() {
   const creatorBps = 10_000 - builderBps - holdersPct * 100;
   let devWei = 0n;
   try {
-    devWei = parseEther(devBuy || "0");
+    devWei = hypePair ? parseEther(devBuy || "0") : 0n; // a first buy at launch is HYPE only: buy a token pair privately right after
   } catch {}
   const [cost, setCost] = useState<{ launchFee: bigint; note: bigint } | null>(null);
   useEffect(() => {
@@ -276,7 +303,17 @@ export function MontraPage() {
   const claimFees = (l: PrivateLaunch) =>
     run(`Claiming ${l.symbol} fees`, async () => {
       const r = await claimFeeBox(p!.core, p!.priv, l, setStatus);
-      setStatus(`${fmt(r.collected)} HYPE of ${l.symbol} fees are in your private balance${r.refund > 0n ? ` (gas ${fmt(r.refund, 6)} HYPE, paid from them)` : ""}.`);
+      setStatus(`${fmtIn(r.collected, l.quote)} of ${l.symbol} fees are in your private balance${r.refund > 0n ? ` (gas ${fmt(r.refund, 6)} HYPE, paid from them)` : ""}.`);
+    });
+  const sellFirstBuy = (l: PrivateLaunch, shareBps: number) =>
+    run(`Selling ${l.symbol} from your first buy`, async () => {
+      const r = await sellDevTokens(p!.core, p!.priv, l, shareBps, setStatus);
+      setStatus(`${fmtIn(r.collected, l.quote)} from your first buy is in your private balance.`);
+    });
+  const reclaim = (l: PrivateLaunch) =>
+    run(`Bringing back ${l.symbol}'s launch-address HYPE`, async () => {
+      const got = await reclaimLaunchAddress(p!.core, p!.priv, l.k, 0n, setStatus);
+      setStatus(`${fmt(got)} HYPE is back in your private balance.`);
     });
   const bringBack = (k: number) =>
     run("Bringing it back", async () => {
@@ -370,11 +407,21 @@ export function MontraPage() {
             </div>
             <div className="stepper">
               <span>Paired with</span>
-              <span className="token-sel">
-                <img src="/tokens/hype.svg" alt="" width={22} height={22} />
-                HYPE
+              <span className="chips">
+                {(pairChoices.length ? pairChoices : [HYPE_ADDR]).map((q) => (
+                  <button key={q} className={pair === q ? "on" : ""} onClick={() => setPair(q)} style={{ padding: "0 10px" }}>
+                    {pairOf(q).symbol}
+                  </button>
+                ))}
               </span>
             </div>
+            {!hypePair && (
+              <p className="muted small" style={{ marginTop: 0 }}>
+                The launch is still paid in HYPE from your private balance; trades and creator fees are in {pairOf(pair).symbol}, and the fees come back
+                into your private balance as {pairOf(pair).symbol}. A first buy at launch needs a HYPE pairing: buy it privately right after, on{" "}
+                <a href="/trade" onClick={(e) => go(e, "/trade")}>Trade</a>.
+              </p>
+            )}
             <div className="stepper">
               <span>Fee per trade</span>
               <span className="chips">
@@ -406,7 +453,7 @@ export function MontraPage() {
                 ))}
               </span>
             </div>
-            <div className="swap-box">
+            {hypePair && <div className="swap-box">
               <div className="k">
                 <span>Dev buy</span>
                 <span>{ready && bal !== null ? `Private ${fmt(bal)} HYPE` : ""}</span>
@@ -418,7 +465,7 @@ export function MontraPage() {
                   HYPE
                 </span>
               </div>
-            </div>
+            </div>}
             <div className="stepper">
               <span>Creator fees to holders</span>
               <span className="chips">
@@ -433,9 +480,9 @@ export function MontraPage() {
               <div className="kv"><span>Your fee box gets</span><span>{(creatorBps / 100).toFixed(0)}% of the creator fees, privately</span></div>
               <div className="kv"><span>Holders get</span><span>{holdersPct}%</span></div>
               {builderBps > 0 && <div className="kv"><span>This site's fee</span><span>{builderBps / 100}% of the creator fees</span></div>}
-              <div className="kv"><span>Paired with</span><span>HYPE · {feePct}% per trade{(row?.earlyBuyFeeWindow ?? 0) > 0 ? " · anti-snipe" : ""}</span></div>
+              <div className="kv"><span>Paired with</span><span>{pairOf(pair).symbol} · {feePct}% per trade{(row?.earlyBuyFeeWindow ?? 0) > 0 ? " · anti-snipe" : ""}</span></div>
               <div className="kv"><span>Supply</span><span>{SUPPLY_LABEL[String(supply)]} coins</span></div>
-              <div className="kv"><span>Dev buy</span><span>{devWei > 0n ? `${fmt(devWei)} HYPE` : "—"}</span></div>
+              <div className="kv"><span>Dev buy</span><span>{devWei > 0n ? `${fmt(devWei)} HYPE` : hypePair ? "—" : "after launch, on Trade"}</span></div>
               {cost && <div className="kv"><span>Montra's launch fee</span><span>{cost.launchFee > 0n ? `${fmt(cost.launchFee, 6)} HYPE` : "none"}</span></div>}
               <div className="kv total"><span>From your private balance</span><span>{cost && cost.note > 0n ? `${fmt(cost.note, 6)} HYPE` : "—"}</span></div>
             </div>
@@ -467,6 +514,11 @@ export function MontraPage() {
                 </button>
               </span>
             </div>
+            {ready && Object.values(tokBal).some((v) => v > 0n) && (
+              <div className="muted small" style={{ marginTop: 6 }}>
+                Also {Object.entries(tokBal).filter(([, v]) => v > 0n).map(([a, v]) => fmtIn(v, a, 4)).join(" · ")} from creator fees
+              </div>
+            )}
             {ready && sheet === "shield" && (
               <div className="sheet">
                 <input className="input" placeholder="HYPE to shield" value={shieldAmt} onChange={(e) => setShieldAmt(e.target.value)} inputMode="decimal" />
@@ -490,8 +542,9 @@ export function MontraPage() {
           <div className="panel">
             <h2 style={{ margin: 0 }}>Private trading</h2>
             <p className="muted small">
-              Buying, selling and holding Montra tokens privately is paused while launches move to Cloak's launcher. It comes back with private
-              trading. Your dev buys wait at their launch addresses, which come from your private account like everything else here.
+              Buying and selling any Montra or Ascend token privately, your own launches included, is on its own page:{" "}
+              <a href="/trade" onClick={(e) => go(e, "/trade")}>Trade</a>. It runs separately from launching, so one never stops the other. Your
+              first buys stay at their launch addresses, which only your private account controls; sell them from your launches below.
             </p>
           </div>
         </div>
@@ -539,7 +592,8 @@ export function MontraPage() {
             const v = boxView[l.token];
             const c = cards[l.token];
             const due = v ? v.owed + v.inBox : 0n;
-            const worth = !!v && ((claimFloor !== null && due >= claimFloor) || v.waiting > 0n);
+            const hypeFees = pairOf(l.quote).symbol === "HYPE";
+            const worth = !!v && (hypeFees ? (claimFloor !== null && due >= claimFloor) || v.waiting > 0n : due > 0n || v.waiting > 0n);
             const devHype = v && c ? Number(formatEther(v.dev)) * c.market.priceHype : 0;
             return (
               <TokenSheet
@@ -558,8 +612,8 @@ export function MontraPage() {
                     <span className="facts">
                       {v ? (
                         <>
-                          <span>Fees owed <b>{fmt(due, 6)} HYPE</b></span>
-                          {v.waiting > 0n ? <span>Waiting to shield <b>{fmt(v.waiting, 6)} HYPE</b></span> : null}
+                          <span>Fees owed <b>{fmtIn(due, l.quote)}</b></span>
+                          {v.waiting > 0n ? <span>Waiting to shield <b>{fmtIn(v.waiting, l.quote)}</b></span> : null}
                           {v.dev > 0n ? <span>Dev buy <b>{num(Number(formatEther(v.dev)))} {l.symbol}</b>{c ? ` ≈ ${usdOrHype(devHype)}` : ""}</span> : null}
                         </>
                       ) : (
@@ -568,6 +622,18 @@ export function MontraPage() {
                     </span>
                     <span className="tok-actions">
                       <button className="btn small" disabled={busy || !worth} onClick={() => claimFees(l)}>{worth || !v ? "Claim fees" : "Not worth claiming yet"}</button>
+                      {v && v.dev > 0n && (
+                        <>
+                          <button className="btn small" disabled={busy} onClick={() => sellFirstBuy(l, 5_000)}>Sell half the first buy</button>
+                          <button className="btn small" disabled={busy} onClick={() => sellFirstBuy(l, 10_000)}>Sell all of it</button>
+                        </>
+                      )}
+                      {v && v.dev === 0n && v.hype > RECLAIM_FLOOR && (
+                        <button className="btn small" disabled={busy} title="HYPE left at this launch's address, for gas" onClick={() => reclaim(l)}>
+                          Bring back {fmt(v.hype, 4)} HYPE
+                        </button>
+                      )}
+                      <a className="btn small" href={`/trade?token=${l.token}`} onClick={(e) => go(e, `/trade?token=${l.token}`)}>Trade</a>
                     </span>
                   </div>
                   <span className="muted small">
@@ -601,7 +667,8 @@ export function MontraPage() {
           <li><b>Shield</b> HYPE into your private balance, ideally well before you launch. This is the one public step.</li>
           <li><b>Launch.</b> One private note is cashed out to a fresh address made for this launch from your private account; that address calls Cloak's launcher, paying Montra's launch fee, your dev buy and its own gas. Cloak's launcher is the creator on chain, for every private launch alike, so a launch names no one.</li>
           <li><b>Your fees</b> go to the launch's fee box: permanent, owned by no one, and able to pay only a receive address of your private account, which shields what arrives. Claiming pays its own gas from the fees.</li>
-          <li><b>Your dev buy</b> stays at that launch address, with a little HYPE for gas. It also sends your fee claims, and the fee box pays its gas back.</li>
+          <li><b>Pairing.</b> HYPE, KNTQ or USDC: the ones Gloam's vault holds, so creator fees can always come back into your private balance. The launch itself is paid in HYPE; a first buy at launch needs a HYPE pairing.</li>
+          <li><b>Your dev buy</b> stays at that launch address, with a little HYPE for gas. Sell it from here: what it brings goes back into your private balance. It also sends your fee claims, and the fee box pays its gas back. Once it holds no tokens, bring its leftover HYPE back too.</li>
           <li><b>If something goes wrong,</b> a launch that doesn't go through leaves its HYPE at the launch address: your next launch uses it, or bring it back into your private balance. A fee box can be pointed at another of your receive addresses, signed by its key.</li>
           <li><b>New device?</b> Connect with the same wallet: your launches, fee boxes and launch addresses are found again from the chain.</li>
         </ol>

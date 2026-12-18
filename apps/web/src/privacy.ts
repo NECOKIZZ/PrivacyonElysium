@@ -33,14 +33,15 @@ export interface Private {
   address: string;
 }
 
-export async function unlockPrivate(wallet: WalletClient): Promise<Private> {
+/** `relay`: where private calls are sent (Cloak's relay by default; trading uses our own keeper). */
+export async function unlockPrivate(wallet: WalletClient, relay: string = RELAY_URL): Promise<Private> {
   const who = wallet.account!.address.toLowerCase();
   const recs = store(`pfe.records.v1.${CHAIN.id}.${who}`);
   const priv = await GloamPrivate.unlock(wallet, {
     publicClient,
     chainId: CHAIN.id,
     ...privacyUnlockConfig(),
-    submit: gloamRelaySubmitter(RELAY_URL),
+    submit: gloamRelaySubmitter(relay),
     logChunk: 5_000_000n, // the public RPC takes the whole range: a first sync in ~3 s, not ~60
     pendingStore: (vault) => store(`pfe.notes.v1.${CHAIN.id}.${who}.${vault.toLowerCase()}`),
     records: {

@@ -3,6 +3,14 @@ import { elysium } from "@cloakely/sdk";
 
 export const RPC_URL = (import.meta.env.VITE_RPC_URL as string | undefined) ?? "https://rpc.elysium.kinetiq.xyz";
 export const RELAY_URL = (import.meta.env.VITE_RELAY_URL as string | undefined) ?? "https://cloak-mainnet-keeper.onrender.com";
+/**
+ * Our own keeper (services/keeper): it relays seat calls for this site's apps (Cloak's relay serves only Cloak's own
+ * sales) and every other private call the same way Cloak's does. Private trading needs it; until it's set, it's off.
+ */
+export const KEEPER_URL = import.meta.env.VITE_KEEPER_URL as string | undefined;
+/** The keeper's seat wallet and the tip each seat call pays it, when tips are on. */
+export const KEEPER_TIP_TO = import.meta.env.VITE_KEEPER_TIP_TO as `0x${string}` | undefined;
+export const KEEPER_TIP = (import.meta.env.VITE_KEEPER_TIP as string | undefined) ?? "0.0005";
 export const CHAIN = { ...elysium, rpcUrls: { default: { http: [RPC_URL] } } };
 
 /**
