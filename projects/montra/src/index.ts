@@ -127,7 +127,8 @@ export async function launchRows(pub: PublicClient): Promise<LaunchRow[]> {
     pub.readContract({ address: book, abi: ABI.terms, functionName: "quoteCount" }),
   ])) as [number, bigint];
   const [assets, lines] = (await pub.readContract({ address: book, abi: ABI.terms, functionName: "quotes", args: [0n, count] })) as [Address[], { status: number }[]];
-  const open = assets.filter((_, i) => lines[i].status === LINE_ACTIVE);
+  // HYPE pairings only: a launch's creator fees come in its pairing, and only HYPE comes back into the private balance
+  const open = assets.filter((a, i) => lines[i].status === LINE_ACTIVE && a.toLowerCase() === HYPE);
   const menus = await pub.multicall({ contracts: open.map((a) => ({ address: book, abi: ABI.terms, functionName: "menuOf", args: [a] }) as const), allowFailure: true });
   const quotes = open.filter((q) => q.toLowerCase() !== HYPE) as Address[];
   const meta = new Map<string, { symbol: string; decimals: number }>([[HYPE, { symbol: "HYPE", decimals: 18 }]]);
@@ -617,7 +618,7 @@ export async function fundFromPrivate(core: GloamCore, to: Address, want: bigint
 export async function launchPrivate(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
   const pub = core.config.publicClient as PublicClient;
   if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
-  if (p.choice.quote.toLowerCase() !== HYPE && p.devBuy > 0n) throw new Error("A first buy needs a HYPE pairing: the launch is paid in HYPE. Launch this pairing without one.");
+  if (p.choice.quote.toLowerCase() !== HYPE) throw new Error("Private launches are paired with HYPE: the creator fees come in the pairing, and only HYPE comes back into the private balance.");
   const cost = await launchCost(pub, p.devBuy);
   const choice = await freshChoice(pub, p.choice);
   const op = devAccount(core, k);
@@ -698,7 +699,7 @@ export interface PreparedLaunch {
 export async function prepareEscrowLaunch(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PreparedLaunch> {
   const pub = core.config.publicClient as PublicClient;
   if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
-  if (p.choice.quote.toLowerCase() !== HYPE && p.devBuy > 0n) throw new Error("A first buy needs a HYPE pairing: the private note pays in HYPE. Launch this pairing without one.");
+  if (p.choice.quote.toLowerCase() !== HYPE) throw new Error("Private launches are paired with HYPE: the creator fees come in the pairing, and only HYPE comes back into the private balance.");
   const { launchFee } = await launchCost(pub, p.devBuy);
   const amount = launchFee + p.devBuy === 0n ? 0n : grossFor(launchFee + p.devBuy, await exitFeeBps(pub));
   if (amount === 0n) throw new Error("Montra's launch is free and there's no first buy: nothing to pay from the note.");

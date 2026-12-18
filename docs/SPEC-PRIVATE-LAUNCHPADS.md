@@ -248,3 +248,46 @@ A launchpad missing 2 can still be traded privately, just not launched on privat
 3. **Launching.** Launcher v2, the Montra and Ascend adapters, fee box v2; the launch form with a launchpad picker.
 4. **Review.** An independent review of every new contract and the keeper before real money; then deploy.
 5. **More launchpads.** Each one: research against section 8, an adapter, a fork test, listing.
+
+### 10.1 Phase 2 so far (18 Dec 2026)
+
+Built and checked on a fork of Elysium mainnet (`npm run build:trade && npm run test:trade`, test/trade.fork.ts), every
+private call sent by our keeper in process, none through Cloak's relay:
+
+- **CloakTradeRouter** (`projects/trade/contracts`): exact-input swaps through the PoolManager, one or more hops, any
+  hook; native HYPE in/out (wrapping for WHYPE pools); everything back to the caller (no recipient argument); an
+  optional tip to the keeper; no owner, no storage. Guards checked: plain HYPE refused, wrong msg.value, expired,
+  below minimum out, hops that don't join.
+- **Trading library** (`projects/trade/src`): markets from the token address alone (Montra through its token and
+  hook; Ascend by building the key: WHYPE or USDC pair, dynamic-fee flag 0x800000, ticks 200, the launchpad as hook,
+  confirmed by `poolCreator`); quotes; buy/sell/roll-over/recovery/rescue on hidden seats labelled with the router.
+  A seat's fallback is a rescue address derived from the private account (never shown), so tokens pushed out after
+  the timeout can still be signed for.
+- **Our keeper** (`services/keeper`): POST /gloam/relay, the protocol of Cloak's keeper. Two wallets: Cloak's relay
+  code (MIT, byte for byte) for the vault, memos and receive addresses; our seat rules for CloakGloamBids seats
+  (owner calls, finish, exits): the seat's label must be one of our apps (Eloscape, Pantheon, Trade), the seat funded,
+  owner calls only to that app's contracts, approvals only for them, token transfers out, plain HYPE to the keeper;
+  simulated first, a gas cap on calls without a proof, per-seat daily counts, hourly budget and per-caller share.
+- Fork results: Montra buy 1 HYPE, half sold, the holding found again by a fresh device from the chain alone, rolled
+  over into a new seat, the rest sold; Ascend WHYPE token bought with 2 HYPE and sold; Ascend USDC token bought with
+  40 private USDC and sold back to private USDC through a receive address; the keeper refusing a stray target, a
+  foreign approval, a bad signature and an unknown app; a holding past its timeout pushed to its rescue address;
+  Alice's wallet sending nothing after her shields.
+
+Still to do in phase 2: the trading screen in the web app; the apps switch their submitter to our keeper
+(`KEEPER_URL`), keeping Cloak's keeper URL only for reads (/leaves, Activity); re-run the Eloscape, Pantheon and
+HyperFlow fork tests through our keeper; deploy the keeper and the router (phase 4 review first).
+
+### 10.2 Rules set by the owner (18 Dec 2026)
+
+- **Two projects, built apart.** Launching (`projects/montra` now, the launcher v2 later) and trading
+  (`projects/trade`) don't import each other; each reads the launchpads it needs on its own (`projects/trade/src/pads.ts`),
+  so a fault in one can't stop the other. In the web app each gets its own screens, loaded and failing on their own.
+  The keeper checks each app's seats by that app's own rule, per call, so one app's rule failing refuses only its calls.
+- **Launch in HYPE only.** A launch's creator fees are paid in the token it is quoted against, and they must be able
+  to come back into the private balance: so launches are quoted in HYPE (Montra's native HYPE, Ascend's WHYPE,
+  unwrapped by the fee box), paid for with private HYPE.
+- **Trade only what the vault holds.** A market is tradable only if its pair is an asset Gloam's vault takes back
+  (HYPE, USDC today; checked against the vault's deposit limit before every buy), since a sale's proceeds go home.
+- **The keeper speaks Cloak's keeper protocol** (POST /gloam/relay), and its seat rules are one self-contained module,
+  so the flow can later run on whichever keeper serves it without the apps changing.
