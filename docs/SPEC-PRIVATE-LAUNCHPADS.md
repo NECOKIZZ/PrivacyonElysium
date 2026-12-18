@@ -3,6 +3,10 @@
 Status: draft for review, 18 Dec 2026. Nothing here is deployed. Facts marked **(chain)** were read from Elysium
 mainnet (chain 99901); **(source)** from a contract's verified source; **(to confirm)** still needs a fork test.
 
+> **The detailed specs are now two, one per project:** `docs/SPEC-LAUNCH.md` (launching) and `docs/SPEC-TRADE.md`
+> (trading), each with a technical part, a plain-words part with examples and scenarios, and recovery. This file stays
+> the overview and the research record.
+
 ## 1. Goal
 
 One app where a user, from their private HYPE balance on Cloak (Gloam's post-quantum vault), can:
@@ -284,10 +288,10 @@ HyperFlow fork tests through our keeper; deploy the keeper and the router (phase
   (`projects/trade`) don't import each other; each reads the launchpads it needs on its own (`projects/trade/src/pads.ts`),
   so a fault in one can't stop the other. In the web app each gets its own screens, loaded and failing on their own.
   The keeper checks each app's seats by that app's own rule, per call, so one app's rule failing refuses only its calls.
-- **Launch in HYPE only.** A launch's creator fees are paid in the token it is quoted against, and they must be able
-  to come back into the private balance: so launches are quoted in HYPE (Montra's native HYPE, Ascend's WHYPE,
-  unwrapped by the fee box), paid for with private HYPE.
+- **Launch only against what the vault holds.** A launch's creator fees are paid in the token it is paired with, and
+  they must come back into the private balance: so launches pair with HYPE, KNTQ or USDC (read live from the vault's
+  deposit limits), and are paid for with private HYPE (Montra's launch fee).
 - **Trade only what the vault holds.** A market is tradable only if its pair is an asset Gloam's vault takes back
-  (HYPE, USDC today; checked against the vault's deposit limit before every buy), since a sale's proceeds go home.
+  (HYPE, KNTQ, USDC today; checked against the vault's deposit limit before every buy), since a sale's proceeds go home.
 - **The keeper speaks Cloak's keeper protocol** (POST /gloam/relay), and its seat rules are one self-contained module,
   so the flow can later run on whichever keeper serves it without the apps changing.

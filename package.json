@@ -22,7 +22,8 @@
     "test:ascend:probe": "NODE_USE_ENV_PROXY=1 tsx test/ascend-probe.fork.ts",
     "build:trade": "node scripts/build-trade.mjs",
     "test:trade": "NODE_USE_ENV_PROXY=1 tsx test/trade.fork.ts",
-    "keeper": "npm start -w services/keeper"
+    "keeper": "npm start -w services/keeper",
+    "test:lost-device": "NODE_USE_ENV_PROXY=1 tsx test/lost-device.fork.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

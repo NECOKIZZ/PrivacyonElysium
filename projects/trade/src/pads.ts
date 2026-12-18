@@ -3,7 +3,7 @@
  * trading keeps working whatever changes there, and the other way round.
  *
  * Only pairs Gloam's vault holds can be traded: what a sale brings must go back into the private balance. Today that
- * is HYPE (Montra's native pools, Ascend's WHYPE pools, unwrapped on the way out) and USDC (Ascend's USDC pools).
+ * is HYPE (Montra's native pools, Ascend's WHYPE pools, unwrapped on the way out), KNTQ and USDC.
  */
 import { parseAbi, stringToHex, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 
@@ -64,11 +64,4 @@ export async function montraHypePath(pub: PublicClient, token: Address): Promise
   const via = await montraPool(pub, pool.quote).catch(() => null);
   if (via && via.quote === zeroAddress) return [via, pool];
   throw new Error(`${pool.symbol} isn't paired with HYPE, so it can't be traded from the private balance.`);
-}
-
-/** Can Gloam's vault take this asset back (a per-deposit limit above zero)? */
-export async function vaultTakes(pub: PublicClient, vault: Address, asset: Address): Promise<boolean> {
-  const LIMIT = parseAbi(["function depositLimit(address) view returns (uint128 perDeposit, uint128 total)"]);
-  const [per] = await pub.readContract({ address: vault, abi: LIMIT, functionName: "depositLimit", args: [asset] }).catch(() => [0n, 0n] as const);
-  return per > 0n;
 }

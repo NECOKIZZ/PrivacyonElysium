@@ -4,3 +4,4 @@ export * from "./seat.js";
 export * from "./plays.js";
 export * from "./elo.js";
 export * from "./recover.js";
+export * from "./collect.js";

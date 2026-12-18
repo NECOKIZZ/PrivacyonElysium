@@ -2,33 +2,37 @@
  * Private trading on Elysium's launchpads (Montra and Ascend for now), straight from the private balance.
  *
  * A trader sees an ordinary token page: buy, sell, their holdings. Underneath, each holding is a **seat**: a one-time
- * account in Cloak's escrow (CloakGloamBids) that only the trader's private account can steer, opened by a private
- * note leaving Gloam's vault straight to it. The seat buys and sells through CloakTradeRouter (ours: exact-input swaps
- * on Elysium's Uniswap v4 PoolManager, any hook), every call signed by the seat's key and sent by our keeper, so the
- * trader's wallet never appears and nothing on chain links the seat to it. What a sale brings back returns to the
- * private balance. The trader never handles a key: the seat's key and its rescue key both come from the private
- * account, so a new device finds every holding again from the chain (recoverPositions).
+ * account in Cloak's escrow (CloakGloamBids) that only the trader's private account can steer. Money goes vault →
+ * seat → trade → back to the vault:
+ *   1. open:  a private HYPE note (the seat's key note) leaves Gloam's vault straight to the seat's address. For a
+ *             HYPE pair it is the whole purchase; for a token pair (KNTQ, USDC) a small key note opens the seat and
+ *             the token follows it from the vault.
+ *   2. trade: the seat buys and sells through CloakTradeRouter (ours: exact-input swaps on Elysium's Uniswap v4
+ *             PoolManager, any hook), every call signed by the seat's key and sent by our keeper. The trader's wallet
+ *             never appears; nothing on chain links the seat to it.
+ *   3. home:  HYPE goes back into the vault through the escrow's own return (finish); a token (KNTQ, USDC) through
+ *             the seat's own receive address (saleReceiveIndex), which shields it.
+ * Only pairs Gloam's vault holds can be traded: what a sale brings must be able to go home.
  *
- * - HYPE pairs (Montra's native HYPE pools, Ascend's WHYPE pools): bought with private HYPE, sold back to it.
- * - USDC pairs (Ascend): bought with private USDC, sold back to it through a fresh receive address (the escrow's own
- *   return can't put USDC into Gloam's vault). These seats also take a little private HYPE, as their key note.
- * - A seat is private until its timeout (a year by default, `privateUntil`). After it, anyone can push what it still
- *   holds to its rescue address (derived from the private account, never shown); before it, `rollOver` moves the
- *   tokens into a new seat with a new timeout.
+ * Nothing is kept only on the device. Every key comes from the private account: the seat's key from its note, its
+ * rescue address and its sale receive address from the note's nullifier. So a new device finds every holding from
+ * the chain (recoverPositions), finishes a sale that was cut off half way (the proceeds waiting at the seat or at its
+ * receive address are brought home), and a seat left past its timeout is still sold from its rescue address
+ * (sellFromRescue). The trader never sees a key.
  *
- * Checked on a fork of Elysium mainnet: test/trade.fork.ts.
+ * Checked on a fork of Elysium mainnet: test/trade.fork.ts and test/lost-device.fork.ts.
  */
 import {
-  encodeAbiParameters, encodeFunctionData, keccak256, maxUint256, parseAbi, parseEther, toHex, zeroAddress,
+  createWalletClient, custom, encodeAbiParameters, encodeFunctionData, keccak256, maxUint256, parseAbi, parseEther, toHex, zeroAddress,
   type Abi, type Address, type Hex, type PublicClient, type WalletClient,
 } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { GloamCore } from "@cloakely/sdk";
 import {
-  HYPE, PRIVACY, UNISWAP, arrivedOf, exitAfterFor, exitFeeBps, fallbackIndex, grossFor, openSeat, recoverSeats, returnSeat, seatCall,
-  type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status,
+  HYPE, PRIVACY, UNISWAP, arrivedOf, collectAsset, exitAfterFor, exitFeeBps, fallbackIndex, grossFor, openSeat, recoverSeats, returnSeat, seatCall,
+  vaultTakes, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status,
 } from "@privacy-for-elysium/eloscape";
-import { PAD_ABI, montraHypePath, montraRouter, vaultTakes } from "./pads.js";
+import { PAD_ABI, montraPool, montraRouter } from "./pads.js";
 import build from "./router.json";
 
 export const ROUTER_ABI = build.CloakTradeRouter.abi as Abi;
@@ -39,17 +43,21 @@ export const ASCEND = {
   launchpad: "0xe0def4221b9840a610d4e7d55812a79a6431a8ec" as Address,
   factory: "0x63f6a8A8d0257c0363251a50cdE8A8b1046e4d19" as Address,
   whype: "0xba876237b0f021a6c6d852d6c26e107997cc5e81" as Address,
-  usdc: "0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65" as Address,
 } as const;
-export const USDC = ASCEND.usdc;
+export const USDC = "0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65" as Address;
+export const KNTQ = "0xe45a355d9e9cAd2aD85F2d03E3eE3102A036acF0" as Address;
+/** The pairs a token can be traded against privately: the assets Gloam's vault holds (each also checked live). */
+export const PAY_ASSETS: Address[] = [HYPE, KNTQ, USDC];
 /** Ascend's pools: the hook sets the fee (Uniswap v4's dynamic-fee flag), ticks 200 apart. */
 const DYNAMIC_FEE = 0x800000;
 const ASCEND_TICK_SPACING = 200;
 
 /** Default life of a holding's seat: a year. */
 export const TRADE_DAYS: SeatDays = 365;
-/** HYPE that opens a USDC holding's seat (its key note), and pays its keeper tips. */
-export const USDC_SEAT_HYPE = parseEther("0.02");
+/** The HYPE key note that opens a token-pair holding's seat (and pays its keeper tips). */
+export const KEY_NOTE_HYPE = parseEther("0.02");
+/** Each seat's own receive address for token sale proceeds: this base plus a number fixed by its note. */
+export const SALE_RECEIVE_BASE = 4_000_000_000;
 
 const ERC20 = parseAbi([
   "function balanceOf(address) view returns (uint256)",
@@ -59,8 +67,17 @@ const ERC20 = parseAbi([
   "function symbol() view returns (string)",
   "function decimals() view returns (uint8)",
 ]);
-const ASCEND_LP = parseAbi(["function poolCreator(bytes32) view returns (address)", "function poolTokenIs0(bytes32) view returns (bool)"]);
+const ASCEND_LP = parseAbi(["function poolCreator(bytes32) view returns (address)"]);
 const VAULT_UNSHIELD = parseAbi(["function unshield(bytes proof, bytes32 root, bytes32 nullifier, address asset, address to, uint256 amount)"]);
+const BIDS_TIMEOUT = parseAbi(["function exitAfterTimeout((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address[] tokens)"]);
+
+/** What trading needs from the private account (the SDK's GloamPrivate): its vault cores and receive addresses. */
+export interface TradeAccount {
+  cores: GloamCore[];
+  receiveAddress(n: number): Promise<Address>;
+  collectReceived(n: number, onStatus?: Status): Promise<unknown[]>;
+}
+const coreOf = (a: TradeAccount) => a.cores.find((c) => c.config.pool.toLowerCase() === PRIVACY.gloamVault.toLowerCase()) ?? a.cores[0];
 
 // ── markets ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -82,23 +99,41 @@ export interface Market {
   token: Address;
   symbol: string;
   decimals: number;
-  /** What it's bought with and sold for: private HYPE, or private USDC. */
-  pay: "HYPE" | "USDC";
-  /** The wrapped form the last pool uses, when HYPE goes in and out wrapped (Ascend's WHYPE); zero otherwise. */
+  /** What it's bought with and sold for, from and to the private balance: HYPE (address zero), KNTQ or USDC. */
+  pay: Address;
+  paySymbol: string;
+  payDecimals: number;
+  /** The wrapped form a pool uses when HYPE goes in and out wrapped (Ascend's WHYPE); zero otherwise. */
   wrapper: Address;
   buy: Hop[];
   sell: Hop[];
 }
 
 const lc = (a: string) => a.toLowerCase();
-const ends = (h: Hop): [Address, Address] => (h.zeroForOne ? [h.key.currency0, h.key.currency1] : [h.key.currency1, h.key.currency0]);
 const reverse = (hops: Hop[]): Hop[] => [...hops].reverse().map((h) => ({ key: h.key, zeroForOne: !h.zeroForOne }));
+export const isHype = (a: Address) => lc(a) === lc(HYPE);
+const PAY_META: Record<string, [string, number]> = { [lc(HYPE)]: ["HYPE", 18], [lc(KNTQ)]: ["KNTQ", 18], [lc(USDC)]: ["USDC", 6] };
 
-/** A Montra token, bought with HYPE through one pool, or two for a token paired with a HYPE-paired Montra token. */
+/**
+ * A Montra token, paid for in its own pairing when the vault holds it (HYPE, KNTQ, USDC), or with HYPE through two
+ * pools for a token paired with a HYPE-paired Montra token. Any other pairing isn't tradable from the private balance.
+ */
 export async function montraMarket(pub: PublicClient, token: Address): Promise<Market> {
-  const path = await montraHypePath(pub, token);
-  const buy = path.map((i) => ({ key: i.key as PoolKey, zeroForOne: i.buyZeroForOne }));
-  return { pad: "montra", token, symbol: path.at(-1)!.symbol, decimals: 18, pay: "HYPE", wrapper: zeroAddress, buy, sell: reverse(buy) };
+  const pool = await montraPool(pub, token);
+  const hop = (p: typeof pool): Hop => ({ key: p.key as PoolKey, zeroForOne: p.buyZeroForOne });
+  let buy: Hop[];
+  let pay: Address;
+  if (PAY_ASSETS.some((a) => lc(a) === lc(pool.quote)) && (await vaultTakes(pub, pool.quote))) {
+    buy = [hop(pool)];
+    pay = pool.quote;
+  } else {
+    const via = await montraPool(pub, pool.quote).catch(() => null);
+    if (!via || !isHype(via.quote)) throw new Error(`${pool.symbol}'s pairing isn't one the private balance holds, so it can't be traded privately.`);
+    buy = [hop(via), hop(pool)];
+    pay = HYPE;
+  }
+  const [paySymbol, payDecimals] = PAY_META[lc(pay)];
+  return { pad: "montra", token, symbol: pool.symbol, decimals: 18, pay, paySymbol, payDecimals, wrapper: zeroAddress, buy, sell: reverse(buy) };
 }
 
 /** The id of a v4 pool (keccak of its key), as the PoolManager computes it. */
@@ -112,26 +147,29 @@ export function poolIdOf(k: PoolKey): Hex {
 }
 
 /**
- * An Ascend token. Its pool's key follows from the token alone (the pairing is WHYPE or USDC, the fee is the hook's,
- * ticks 200 apart, the launchpad is the hook), and the launchpad confirms it (poolCreator).
+ * An Ascend token. Its pool's key follows from the token alone (the pairing is WHYPE, KNTQ or USDC, the fee is the
+ * hook's, ticks 200 apart, the launchpad is the hook), and the launchpad confirms it (poolCreator).
  */
 export async function ascendMarket(pub: PublicClient, token: Address): Promise<Market> {
-  for (const quote of [ASCEND.whype, ASCEND.usdc]) {
+  for (const quote of [ASCEND.whype, KNTQ, USDC]) {
     const [c0, c1] = BigInt(token) < BigInt(quote) ? [token, quote] : [quote, token];
     const key: PoolKey = { currency0: c0, currency1: c1, fee: DYNAMIC_FEE, tickSpacing: ASCEND_TICK_SPACING, hooks: ASCEND.launchpad };
     const creator = await pub.readContract({ address: ASCEND.launchpad, abi: ASCEND_LP, functionName: "poolCreator", args: [poolIdOf(key)] }).catch(() => zeroAddress);
     if (lc(creator) === lc(zeroAddress)) continue;
+    const wrapped = lc(quote) === lc(ASCEND.whype);
+    const pay = wrapped ? HYPE : quote;
+    if (!(await vaultTakes(pub, pay))) throw new Error("This token's pairing can't come back into the private balance right now.");
     const symbol = await pub.readContract({ address: token, abi: ERC20, functionName: "symbol" }).catch(() => "TOKEN");
     const buy: Hop[] = [{ key, zeroForOne: lc(c0) === lc(quote) }];
-    const usdc = lc(quote) === lc(ASCEND.usdc);
-    return { pad: "ascend", token, symbol, decimals: 18, pay: usdc ? "USDC" : "HYPE", wrapper: usdc ? zeroAddress : ASCEND.whype, buy, sell: reverse(buy) };
+    const [paySymbol, payDecimals] = PAY_META[lc(pay)];
+    return { pad: "ascend", token, symbol, decimals: 18, pay, paySymbol, payDecimals, wrapper: wrapped ? ASCEND.whype : zeroAddress, buy, sell: reverse(buy) };
   }
   throw new Error("Not an Ascend token.");
 }
 
 /** Montra or Ascend, whichever launched it. */
 export async function findMarket(pub: PublicClient, token: Address): Promise<Market> {
-  return montraMarket(pub, token).catch(() => ascendMarket(pub, token));
+  return montraMarket(pub, token).catch((e: Error) => ascendMarket(pub, token).catch(() => Promise.reject(e)));
 }
 
 // ── orders ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -148,9 +186,9 @@ export interface Order {
   tip: bigint;
 }
 
-/** The router order for a buy (HYPE or USDC in, the token out) or a sale (the token in, HYPE or USDC out). */
+/** The router order for a buy (the pairing in, the token out) or a sale (the token in, the pairing out). */
 export function orderFor(m: Market, side: "buy" | "sell", amountIn: bigint, o: { minOut?: bigint; deadline?: bigint; tip?: bigint; tipTo?: Address } = {}): Order {
-  const hype = m.pay === "HYPE";
+  const hype = isHype(m.pay);
   return {
     route: side === "buy" ? m.buy : m.sell,
     amountIn,
@@ -184,27 +222,26 @@ export async function simulateOrder(pub: PublicClient, router: Address, o: Order
   return r.result as unknown as bigint;
 }
 
-/**
- * A quote that needs no seat: each pool's own exact-input quote, hop by hop (Montra's router quotes any v4 pool).
- * Montra's quote takes the hook's fee into account only on Montra's own pools; take it as a guide on Ascend's.
- */
+/** A quote that needs no seat: each pool's own exact-input quote, hop by hop (Montra's router quotes any v4 pool). */
 export async function quoteHops(pub: PublicClient, hops: Hop[], amountIn: bigint): Promise<bigint> {
   const router = await montraRouter(pub);
   let amount = amountIn;
   for (const h of hops) {
     const r = await pub.simulateContract({ address: router, abi: PAD_ABI.montraRouter, functionName: "quoteExactIn", args: [h.key, h.zeroForOne, amount] } as never);
-    amount = r.result as bigint;
+    amount = (r as { result: bigint }).result;
   }
   return amount;
 }
 
-/** Tokens for `amountIn` (buy) or HYPE/USDC for `amountIn` tokens (sell), before any seat exists. */
+/** Tokens for `amountIn` of the pairing (buy), or the pairing for `amountIn` tokens (sell), before any seat exists. */
 export async function quote(pub: PublicClient, router: Address, m: Market, side: "buy" | "sell", amountIn: bigint): Promise<bigint> {
-  if (side === "buy" && m.pay === "HYPE") return simulateOrder(pub, router, orderFor(m, "buy", amountIn));
+  if (side === "buy" && isHype(m.pay)) return simulateOrder(pub, router, orderFor(m, "buy", amountIn));
   return quoteHops(pub, side === "buy" ? m.buy : m.sell, amountIn);
 }
 
 const less = (x: bigint, bps: number) => (x * BigInt(10_000 - bps)) / 10_000n;
+/** Ten minutes from the chain's own clock (not the device's, which may be off). */
+const deadlineOf = async (pub: PublicClient) => (await pub.getBlock()).timestamp + 600n;
 
 // ── seats as holdings ────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -222,6 +259,25 @@ export function rescueAccount(core: GloamCore, n: number): PrivateKeyAccount {
   return privateKeyToAccount(core.exitKeyFor(keccak256(toHex(`privacy-on-elysium/trade-rescue/${n}`))));
 }
 export const rescueAddress = (core: GloamCore, n: number) => Promise.resolve(rescueAccount(core, n).address);
+/** The rescue key of a seat, from its note alone. */
+export const seatRescue = (core: GloamCore, seat: Pick<Seat, "key">) => rescueAccount(core, fallbackIndex(seat.key.nullifier));
+
+/** The receive-address index a seat's token proceeds go home through: fixed by its note, so any device finds it. */
+export function saleReceiveIndex(nullifier: Hex): number {
+  return SALE_RECEIVE_BASE + Number(BigInt(nullifier) % 1_000_000_000n);
+}
+
+/** A seat's way home through its receive address: anything there (HYPE and the pairing) is shielded by collect(). */
+function homeRoute(acct: TradeAccount, seat: Seat, pay: Address): () => Promise<ReceiveRoute> {
+  const n = saleReceiveIndex(seat.key.nullifier);
+  return async () => ({
+    address: await acct.receiveAddress(n),
+    collect: async () => {
+      await acct.collectReceived(n);
+      if (!isHype(pay)) await collectAsset(acct, n, pay);
+    },
+  });
+}
 
 export interface TradeSetup {
   /** Our CloakTradeRouter. */
@@ -246,36 +302,39 @@ async function waitFor(what: string, ok: () => Promise<boolean>, ms = 120_000): 
 }
 
 const tokenBalance = (pub: PublicClient, token: Address, who: Address) => pub.readContract({ address: token, abi: ERC20, functionName: "balanceOf", args: [who] }) as Promise<bigint>;
+const payBalance = (pub: PublicClient, pay: Address, who: Address) => (isHype(pay) ? pub.getBalance({ address: who }) : tokenBalance(pub, pay, who));
 
 /**
- * Buy privately: `amount` of private HYPE (or USDC, for a USDC pair) goes into a new seat, which buys the token.
- * `amount` is what leaves the private balance; Gloam's exit fee and the keeper's tip come out of it.
+ * Buy privately: `amount` of the private pairing (HYPE, KNTQ or USDC) goes into a new seat, which buys the token.
+ * `amount` is what leaves the private balance; Gloam's exit fee and the keeper's tip come out of it (a token pair's
+ * seat also takes its small HYPE key note).
  */
 export async function buyPrivately(
-  core: GloamCore,
+  acct: TradeAccount,
   s: TradeSetup,
   m: Market,
   p: { amount: bigint; slippageBps?: number; days?: SeatDays },
   onStatus: Status = () => {},
 ): Promise<{ position: Position; got: bigint; txs: Hex[] }> {
+  const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
+  // only what the vault takes back: a sale's proceeds must be able to come home
+  if (!(await vaultTakes(pub, m.pay))) throw new Error(`Gloam's vault doesn't take ${m.paySymbol} back right now, so ${m.symbol} can't be bought privately.`);
   const exclude = new Set<bigint>();
   const slip = p.slippageBps ?? 300;
   const tip = s.keeper?.tip ?? 0n;
   const txs: Hex[] = [];
-  // only what the vault takes back: a sale's proceeds must be able to come home
-  if (!(await vaultTakes(pub, PRIVACY.gloamVault, m.pay === "HYPE" ? HYPE : USDC))) throw new Error(`Gloam's vault doesn't take ${m.pay} back right now, so ${m.symbol} can't be bought privately.`);
   let seat: Seat;
   let amountIn: bigint;
-  if (m.pay === "HYPE") {
+  if (isHype(m.pay)) {
     seat = await openTradeSeat(core, s, p.amount, p.days ?? TRADE_DAYS, exclude, onStatus);
     if (seat.arrived <= tip) throw new Error("Too little to cover the keeper's tip.");
     amountIn = seat.arrived - tip;
   } else {
-    // the key note is HYPE (so the seat is found again like every other); the USDC follows it to the seat
-    seat = await openTradeSeat(core, s, grossFor(USDC_SEAT_HYPE), p.days ?? TRADE_DAYS, exclude, onStatus);
-    onStatus("Moving USDC from your private balance");
-    const note = await core.exactNote(USDC, p.amount, onStatus, exclude);
+    // the key note is HYPE (so every seat is found again the same way); the pairing follows it to the seat
+    seat = await openTradeSeat(core, s, grossFor(KEY_NOTE_HYPE), p.days ?? TRADE_DAYS, exclude, onStatus);
+    onStatus(`Moving ${m.paySymbol} from your private balance`);
+    const note = await core.exactNote(m.pay, p.amount, onStatus, exclude);
     const sp = await core.spendProof(note, seat.account, onStatus);
     txs.push(await core.config.submit({
       kind: "unshield",
@@ -283,13 +342,14 @@ export async function buyPrivately(
       data: encodeFunctionData({ abi: VAULT_UNSHIELD, functionName: "unshield", args: [sp.proof, sp.root, sp.nullifier, sp.asset, seat.account, sp.amount] }),
     }));
     amountIn = arrivedOf(p.amount, await exitFeeBps(pub));
-    await waitFor("the seat's USDC", async () => (await tokenBalance(pub, USDC, seat.account)) >= amountIn);
-    txs.push(await seatCall(core, seat, { target: USDC, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, amountIn] }) }));
+    await waitFor(`the seat's ${m.paySymbol}`, async () => (await tokenBalance(pub, m.pay, seat.account)) >= amountIn);
+    txs.push(await seatCall(core, seat, { target: m.pay, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, maxUint256] }) }));
   }
   txs.unshift(seat.txHash as Hex);
   await waitFor("the seat's HYPE", async () => (await pub.getBalance({ address: seat.account })) >= seat.arrived);
   onStatus(`Buying ${m.symbol}`);
-  const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address });
+  // a token-pair buy tips from the key note's HYPE (msg.value), a HYPE buy from the HYPE it spends
+  const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline: await deadlineOf(pub) });
   const expect = await simulateOrder(pub, s.router, o, seat.account);
   const call = swapCall({ ...o, minOut: less(expect, slip) });
   txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
@@ -297,112 +357,193 @@ export async function buyPrivately(
   return { position: { seat, market: m }, got, txs };
 }
 
-/** What a holding is: its tokens, what they'd sell for now (HYPE or USDC), and until when it stays private. */
-export async function positionView(pub: PublicClient, router: Address, pos: Position): Promise<{ tokens: bigint; worth: bigint; privateUntil: number; idle: bigint }> {
+/** What a holding is: its tokens, what they'd sell for now (in the pairing), until when it stays private, and what's idle. */
+export async function positionView(pub: PublicClient, pos: Position): Promise<{ tokens: bigint; worth: bigint; privateUntil: number; idle: bigint }> {
   const tokens = await tokenBalance(pub, pos.market.token, pos.seat.account);
   const worth = tokens > 0n ? await quoteHops(pub, pos.market.sell, tokens).catch(() => 0n) : 0n;
-  const idle = pos.market.pay === "HYPE" ? await pub.getBalance({ address: pos.seat.account }) : await tokenBalance(pub, USDC, pos.seat.account);
-  void router;
+  const idle = await payBalance(pub, pos.market.pay, pos.seat.account);
   return { tokens, worth, privateUntil: Number(pos.seat.key.exitAfter), idle };
 }
 
 /**
  * Sell privately: `shareBps` of the holding (10,000 for all) is sold from its seat, and what it brings goes back to
- * the private balance. HYPE returns through the escrow's own return (finish); USDC through a fresh receive address of
- * the private account (`viaReceive`, as Pantheon returns its margin). A partial sale leaves the rest in the seat.
+ * the private balance (bringHome). A partial sale leaves the rest in the seat.
  */
 export async function sellPrivately(
-  core: GloamCore,
+  acct: TradeAccount,
   s: TradeSetup,
   pos: Position,
-  p: { shareBps?: number; slippageBps?: number; viaReceive?: () => Promise<ReceiveRoute> } = {},
+  p: { shareBps?: number; slippageBps?: number } = {},
   onStatus: Status = () => {},
 ): Promise<{ sold: bigint; got: bigint; txs: Hex[] }> {
+  const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const { seat, market: m } = pos;
-  const share = BigInt(p.shareBps ?? 10_000);
   const held = await tokenBalance(pub, m.token, seat.account);
-  const sold = (held * share) / 10_000n;
+  const sold = (held * BigInt(p.shareBps ?? 10_000)) / 10_000n;
   if (sold === 0n) throw new Error("Nothing to sell.");
   const txs: Hex[] = [];
   const allowance = (await pub.readContract({ address: m.token, abi: ERC20, functionName: "allowance", args: [seat.account, s.router] })) as bigint;
   if (allowance < sold) txs.push(await seatCall(core, seat, { target: m.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, maxUint256] }) }));
   onStatus(`Selling ${m.symbol}`);
-  // a HYPE sale pays the tip out of what it brings; a USDC sale out of the seat's key-note HYPE
+  // a HYPE sale pays the tip out of what it brings; a token-pair sale out of the seat's key-note HYPE, while it lasts
   const tip = s.keeper?.tip ?? 0n;
-  const usdcTip = m.pay === "USDC" && tip > 0n && (await pub.getBalance({ address: seat.account })) >= tip ? tip : 0n;
-  const o = orderFor(m, "sell", sold, { tip: m.pay === "HYPE" ? tip : usdcTip, tipTo: s.keeper?.address });
+  const useTip = isHype(m.pay) ? tip : tip > 0n && (await pub.getBalance({ address: seat.account })) >= tip ? tip : 0n;
+  const o = orderFor(m, "sell", sold, { tip: useTip, tipTo: s.keeper?.address, deadline: await deadlineOf(pub) });
   const expect = await simulateOrder(pub, s.router, o, seat.account);
   const call = swapCall({ ...o, minOut: less(expect, p.slippageBps ?? 300) });
-  const before = m.pay === "HYPE" ? await pub.getBalance({ address: seat.account }) : await tokenBalance(pub, USDC, seat.account);
+  const before = await payBalance(pub, m.pay, seat.account);
   txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
-  const after = m.pay === "HYPE" ? await pub.getBalance({ address: seat.account }) : await tokenBalance(pub, USDC, seat.account);
-  const got = after - before;
+  const got = (await payBalance(pub, m.pay, seat.account)) - before;
   onStatus("Returning it to your private balance");
-  txs.push(...(await bringHome(core, pos, p.viaReceive, onStatus)));
+  txs.push(...(await bringHome(acct, pos, onStatus)));
   return { sold, got, txs };
 }
 
 /**
- * Everything but the token back into the private balance: USDC through a receive address, then HYPE through finish
- * (last: a seat that holds nothing else is closed by it).
+ * Everything in a seat but its token back into the private balance: a token pairing through the seat's receive
+ * address, then HYPE through finish (last: a seat that holds nothing else is closed by it). Also collects anything
+ * already waiting at that receive address (a sale cut off half way). Safe to repeat.
  */
-export async function bringHome(core: GloamCore, pos: Position, viaReceive?: () => Promise<ReceiveRoute>, onStatus: Status = () => {}): Promise<Hex[]> {
+export async function bringHome(acct: TradeAccount, pos: Position, onStatus: Status = () => {}): Promise<Hex[]> {
+  const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const txs: Hex[] = [];
-  const usdc = await tokenBalance(pub, USDC, pos.seat.account);
-  if (usdc > 0n) {
-    if (!viaReceive) throw new Error("USDC comes home through a receive address of the private account.");
-    const route = await viaReceive();
-    txs.push(await seatCall(core, pos.seat, { target: USDC, data: encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [route.address, usdc] }) }));
-    onStatus("Sweeping the USDC into your private balance");
-    await route.collect();
+  const route = homeRoute(acct, pos.seat, pos.market.pay);
+  if (!isHype(pos.market.pay)) {
+    const idle = await tokenBalance(pub, pos.market.pay, pos.seat.account);
+    if (idle > 0n) {
+      const r = await route();
+      txs.push(await seatCall(core, pos.seat, { target: pos.market.pay, data: encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [r.address, idle] }) }));
+    }
   }
-  txs.push(...(await returnSeat(core, pos.seat, onStatus, viaReceive)));
+  const r = await route();
+  if ((await pub.getBalance({ address: r.address })) > 0n || (!isHype(pos.market.pay) && (await tokenBalance(pub, pos.market.pay, r.address)) > 0n)) {
+    onStatus(`Sweeping the ${pos.market.paySymbol} into your private balance`);
+    await r.collect();
+  }
+  txs.push(...(await returnSeat(core, pos.seat, onStatus, route)));
   return txs;
 }
 
 /**
  * Before a holding's seat times out: a new seat (a small HYPE key note), the tokens moved into it, and the old seat's
- * HYPE back to the private balance. The trader sees only a later "private until".
+ * leftovers back to the private balance. The trader sees only a later "private until".
  */
-export async function rollOver(core: GloamCore, s: TradeSetup, pos: Position, p: { days?: SeatDays; viaReceive?: () => Promise<ReceiveRoute> } = {}, onStatus: Status = () => {}): Promise<Position> {
+export async function rollOver(acct: TradeAccount, s: TradeSetup, pos: Position, p: { days?: SeatDays } = {}, onStatus: Status = () => {}): Promise<Position> {
+  const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
-  const seat = await openTradeSeat(core, s, grossFor(USDC_SEAT_HYPE), p.days ?? TRADE_DAYS, new Set(), onStatus);
+  const seat = await openTradeSeat(core, s, grossFor(KEY_NOTE_HYPE), p.days ?? TRADE_DAYS, new Set(), onStatus);
   await waitFor("the new seat", async () => (await pub.getBalance({ address: seat.account })) >= seat.arrived);
   const held = await tokenBalance(pub, pos.market.token, pos.seat.account);
   onStatus("Moving the holding to its new seat");
   if (held > 0n) await seatCall(core, pos.seat, { target: pos.market.token, data: encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [seat.account, held] }) });
-  await bringHome(core, pos, p.viaReceive, onStatus);
+  await bringHome(acct, pos, onStatus);
   return { seat, market: pos.market };
 }
 
+/** A recovered holding, with what's left to do. */
+export interface FoundPosition extends Position {
+  tokens: bigint;
+  /** The pairing or HYPE waiting in the seat or at its receive address (a sale cut off half way): bringHome finishes it. */
+  waiting: boolean;
+  /** Past its timeout: anyone could already have pushed it to its rescue address (sellFromRescue). */
+  expired: boolean;
+  /** Tokens already at the rescue address. */
+  rescued: bigint;
+}
+
 /**
- * Every holding of this private account, found from the chain: its trading seats (recoverSeats, with the router as
- * the label and the rescue addresses as fallbacks), each with the token its first swap bought.
+ * Every holding of this private account, found from the chain alone: its trading seats (recoverSeats, labelled with
+ * the router, fallbacks at the rescue addresses), each with the token its first swap bought and what's left to do.
+ * Seats that hold nothing and have nothing waiting are left out.
  */
-export async function recoverPositions(core: GloamCore, router: Address, o: { logChunk?: bigint; onStatus?: Status } = {}): Promise<Position[]> {
+export async function recoverPositions(acct: TradeAccount, router: Address, o: { logChunk?: bigint; onStatus?: Status } = {}): Promise<FoundPosition[]> {
+  const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const seats: FoundSeat[] = await recoverSeats(core, { labels: [router], receiveAddress: (n) => rescueAddress(core, n), logChunk: o.logChunk, onStatus: o.onStatus });
-  const out: Position[] = [];
+  const now = (await pub.getBlock()).timestamp;
+  const out: FoundPosition[] = [];
   for (const seat of seats) {
     const logs = await pub.getContractEvents({ address: router, abi: ROUTER_ABI, eventName: "Swapped", args: { caller: seat.account }, fromBlock: seat.openedBlock } as never);
     const first = logs[0] as unknown as { args: { tokenOut: Address } } | undefined;
-    if (!first) continue;
-    const market = await findMarket(pub, first.args.tokenOut).catch(() => null);
-    if (market) out.push({ seat, market });
+    const rescue = seatRescue(core, seat).address;
+    let market: Market | null = null;
+    if (first) market = await findMarket(pub, first.args.tokenOut).catch(() => null);
+    else {
+      // opened but never traded (cut off before the buy): bring back whatever reached it
+      const pay = (await Promise.all(PAY_ASSETS.filter((a) => !isHype(a)).map(async (a) => ((await tokenBalance(pub, a, seat.account)) > 0n ? a : null)))).find(Boolean) ?? HYPE;
+      market = { pad: "montra", token: HYPE, symbol: "", decimals: 18, pay, paySymbol: PAY_META[lc(pay)][0], payDecimals: PAY_META[lc(pay)][1], wrapper: zeroAddress, buy: [], sell: [] };
+    }
+    if (!market) continue;
+    const tokens = isHype(market.token) ? 0n : await tokenBalance(pub, market.token, seat.account);
+    const rescued = isHype(market.token) ? 0n : await tokenBalance(pub, market.token, rescue);
+    const home = await acct.receiveAddress(saleReceiveIndex(seat.key.nullifier));
+    const waitingAt = (await pub.getBalance({ address: home })) + (isHype(market.pay) ? 0n : await tokenBalance(pub, market.pay, home));
+    const idle = (await pub.getBalance({ address: seat.account })) + (isHype(market.pay) ? 0n : await tokenBalance(pub, market.pay, seat.account));
+    const waiting = waitingAt > 0n || (tokens === 0n && idle > 0n);
+    if (tokens === 0n && !waiting && rescued === 0n) continue;
+    out.push({ seat, market, tokens, waiting, expired: now > seat.key.exitAfter, rescued });
   }
   return out;
 }
 
 /**
- * After a seat's timeout, if it was never rolled over: its tokens (and HYPE) go to its rescue address. Anyone may send
- * this; the keeper does. The rescue key then signs from there.
+ * After a seat's timeout, if it was never rolled over: its token and pairing go to its rescue address. Anyone may send
+ * this; the keeper does. Then sellFromRescue sells from there.
  */
-export async function rescueAfterTimeout(core: GloamCore, pos: Position): Promise<{ tx: Hex; rescue: PrivateKeyAccount }> {
-  const BIDS = parseAbi(["function exitAfterTimeout((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address[] tokens)"]);
-  const tx = await core.config.submit({ kind: "escrow", to: pos.seat.bids, data: encodeFunctionData({ abi: BIDS, functionName: "exitAfterTimeout", args: [pos.seat.key as never, [pos.market.token, USDC]] }) });
-  return { tx, rescue: rescueAccount(core, fallbackIndex(pos.seat.key.nullifier)) };
+export async function rescueAfterTimeout(acct: TradeAccount, pos: Position): Promise<{ tx: Hex; rescue: PrivateKeyAccount }> {
+  const core = coreOf(acct);
+  const tokens = [pos.market.token, ...(isHype(pos.market.pay) ? [] : [pos.market.pay])].filter((t) => !isHype(t));
+  const tx = await core.config.submit({ kind: "escrow", to: pos.seat.bids, data: encodeFunctionData({ abi: BIDS_TIMEOUT, functionName: "exitAfterTimeout", args: [pos.seat.key as never, tokens] }) });
+  return { tx, rescue: seatRescue(core, pos.seat) };
+}
+
+/**
+ * The way out for a holding pushed to its rescue address: the rescue key (from the private account) sells the token
+ * through the router and sends the proceeds to the seat's receive address, which shields them. The rescue address
+ * needs a little HYPE for gas: cashed out to it from the private balance when it has none. This address is public
+ * and unlinked, like the seat; it is never shown to the trader.
+ */
+export async function sellFromRescue(acct: TradeAccount, s: TradeSetup, pos: Position, onStatus: Status = () => {}): Promise<{ sold: bigint; collected: boolean }> {
+  const core = coreOf(acct);
+  const pub = core.config.publicClient as PublicClient;
+  const rescue = seatRescue(core, pos.seat);
+  const gp = await pub.getGasPrice();
+  const need = gp * 2n * 900_000n;
+  const have = await pub.getBalance({ address: rescue.address });
+  if (have < need) {
+    onStatus("Sending the rescue address a little HYPE for gas");
+    await core.withdraw(HYPE, rescue.address, grossFor(need - have, await exitFeeBps(pub)), onStatus);
+    await waitFor("the rescue address's gas", async () => (await pub.getBalance({ address: rescue.address })) >= need);
+  }
+  const wallet = createWalletClient({ account: rescue, chain: pub.chain, transport: custom({ request: pub.request as never }) });
+  const send = async (to: Address, data: Hex, value = 0n) => {
+    const hash = await wallet.sendTransaction({ account: rescue, chain: pub.chain, to, data, value } as never);
+    const rc = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
+    if (rc.status !== "success") throw new Error(`The rescue step failed (${hash}).`);
+  };
+  const m = pos.market;
+  const sold = await tokenBalance(pub, m.token, rescue.address);
+  const home = homeRoute(acct, pos.seat, m.pay);
+  const r = await home();
+  if (sold > 0n) {
+    onStatus(`Selling ${m.symbol} from the rescue address`);
+    await send(m.token, encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, sold] }));
+    const o = orderFor(m, "sell", sold, { deadline: await deadlineOf(pub) });
+    const expect = await simulateOrder(pub, s.router, o, rescue.address);
+    await send(s.router, swapCall({ ...o, minOut: less(expect, 300) }).data);
+  }
+  // everything of the pairing, and the HYPE but its last gas, to the seat's receive address
+  if (!isHype(m.pay)) {
+    const t = await tokenBalance(pub, m.pay, rescue.address);
+    if (t > 0n) await send(m.pay, encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [r.address, t] }));
+  }
+  const left = (await pub.getBalance({ address: rescue.address })) - gp * 2n * 30_000n;
+  if (left > 0n) await send(r.address, "0x", left);
+  onStatus("Moving it into your private balance");
+  await r.collect();
+  return { sold, collected: true };
 }
 
 // ── deploying the router ─────────────────────────────────────────────────────────────────────────────────────────

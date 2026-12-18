@@ -21,7 +21,7 @@
  */
 import { createWalletClient, custom, decodeEventLog, encodeAbiParameters, encodeFunctionData, keccak256, parseAbi, stringToHex, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import type { GloamCore } from "@cloakely/sdk";
-import { HYPE, PRIVACY, exitFeeBps, grossFor, type Status } from "@privacy-for-elysium/eloscape";
+import { HYPE, PRIVACY, collectAsset, exitFeeBps, grossFor, vaultTakes, type Status } from "@privacy-for-elysium/eloscape";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import abis from "./abis.json";
 import launcherBuild from "./launcher.json";
@@ -127,8 +127,11 @@ export async function launchRows(pub: PublicClient): Promise<LaunchRow[]> {
     pub.readContract({ address: book, abi: ABI.terms, functionName: "quoteCount" }),
   ])) as [number, bigint];
   const [assets, lines] = (await pub.readContract({ address: book, abi: ABI.terms, functionName: "quotes", args: [0n, count] })) as [Address[], { status: number }[]];
-  // HYPE pairings only: a launch's creator fees come in its pairing, and only HYPE comes back into the private balance
-  const open = assets.filter((a, i) => lines[i].status === LINE_ACTIVE && a.toLowerCase() === HYPE);
+  // only pairings Gloam's vault holds (HYPE, KNTQ, USDC today): a launch's creator fees come in its pairing, and
+  // they must be able to come back into the private balance
+  const active = assets.filter((_, i) => lines[i].status === LINE_ACTIVE);
+  const takes = await Promise.all(active.map((a) => vaultTakes(pub, a)));
+  const open = active.filter((_, i) => takes[i]);
   const menus = await pub.multicall({ contracts: open.map((a) => ({ address: book, abi: ABI.terms, functionName: "menuOf", args: [a] }) as const), allowFailure: true });
   const quotes = open.filter((q) => q.toLowerCase() !== HYPE) as Address[];
   const meta = new Map<string, { symbol: string; decimals: number }>([[HYPE, { symbol: "HYPE", decimals: 18 }]]);
@@ -502,6 +505,8 @@ export interface PrivateLaunch {
   token: Address;
   poolId: Hex;
   hook: Address;
+  /** What it pairs with, and so what its creator fees come in (HYPE is address zero). */
+  quote: Address;
   box: Address;
   /** The fee splitter, when the creator shares the fees with holders or us. */
   splitter?: Address;
@@ -618,7 +623,8 @@ export async function fundFromPrivate(core: GloamCore, to: Address, want: bigint
 export async function launchPrivate(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
   const pub = core.config.publicClient as PublicClient;
   if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
-  if (p.choice.quote.toLowerCase() !== HYPE) throw new Error("Private launches are paired with HYPE: the creator fees come in the pairing, and only HYPE comes back into the private balance.");
+  if (!(await vaultTakes(pub, p.choice.quote))) throw new Error("This pairing can't be launched privately: its creator fees couldn't come back into the private balance.");
+  if (p.choice.quote.toLowerCase() !== HYPE && p.devBuy > 0n) throw new Error("A first buy at launch needs a HYPE pairing; buy it privately right after the launch instead.");
   const cost = await launchCost(pub, p.devBuy);
   const choice = await freshChoice(pub, p.choice);
   const op = devAccount(core, k);
@@ -649,7 +655,7 @@ export async function launchPrivate(core: GloamCore, acct: FeeAccount, launcher:
   const info = await tokenInfo(pub, token);
   const splitter = ev.splitter as Address;
   return {
-    k, token, poolId: info.poolId, hook: info.hook, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter,
+    k, token, poolId: info.poolId, hook: info.hook, quote: info.quote, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter,
     destination, dev: op.address, symbol: info.symbol, name: info.name, launchTx,
   };
 }
@@ -662,17 +668,25 @@ export const SHIELD_GAS = 18_200_000n;
 
 /**
  * Bring a launch address's HYPE back into the private balance (an unfinished launch's money, or gas it no longer
- * needs), keeping `keep` there. The launch address shields it itself, paying the deposit's gas.
+ * needs), keeping `keep` there. The launch address sends it to its launch's receive address (a plain transfer, a few
+ * tens of thousands of gas), and the receive address is shielded by the relay, so even the last few cents of gas come home.
  */
 export async function reclaimLaunchAddress(core: GloamCore, acct: FeeAccount, k: number, keep = 0n, onStatus: Status = () => {}): Promise<bigint> {
   const pub = core.config.publicClient as PublicClient;
   const op = devAccount(core, k);
   const [bal, gp, fees] = await Promise.all([pub.getBalance({ address: op.address }), pub.getGasPrice(), pub.estimateFeesPerGas().catch(() => ({ maxFeePerGas: 0n }))]);
   const maxFee = (fees.maxFeePerGas ?? 0n) > gp * GAS_HEADROOM ? fees.maxFeePerGas! : gp * GAS_HEADROOM;
-  const amount = bal - keep - maxFee * SHIELD_GAS;
+  const n = feeRouteIndex(k);
+  const to = await acct.receiveAddress(n);
+  // a receive address already used is a small contract, so a transfer to it costs a little more than 21,000: measured
+  const gas = ((await pub.estimateGas({ account: op.address, to, value: 1n }).catch(() => 60_000n)) * 12n) / 10n;
+  const amount = bal - keep - maxFee * gas;
   if (amount <= 0n) throw new Error("Not enough at the launch address to be worth bringing back.");
   onStatus("Bringing the launch address's HYPE back into your private balance");
-  await acct.shieldHype(seedWallet(pub, op), amount, onStatus);
+  const hash = await seedWallet(pub, op).sendTransaction({ account: op, chain: pub.chain, to, value: amount, gas, maxFeePerGas: maxFee, maxPriorityFeePerGas: maxFee < gp ? maxFee : gp } as never);
+  const rc = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
+  if (rc.status !== "success") throw new Error("The transfer from the launch address failed; its HYPE is still there.");
+  await acct.collectReceived(n, onStatus);
   return amount;
 }
 
@@ -699,7 +713,8 @@ export interface PreparedLaunch {
 export async function prepareEscrowLaunch(core: GloamCore, acct: FeeAccount, launcher: Address, p: LaunchInput, k: number, onStatus: Status = () => {}): Promise<PreparedLaunch> {
   const pub = core.config.publicClient as PublicClient;
   if (p.supply !== undefined && (p.supply < 1_000_000_000n || p.supply > 1_000_000_000_000_000n)) throw new Error("Supply is one billion to one quadrillion coins.");
-  if (p.choice.quote.toLowerCase() !== HYPE) throw new Error("Private launches are paired with HYPE: the creator fees come in the pairing, and only HYPE comes back into the private balance.");
+  if (!(await vaultTakes(pub, p.choice.quote))) throw new Error("This pairing can't be launched privately: its creator fees couldn't come back into the private balance.");
+  if (p.choice.quote.toLowerCase() !== HYPE && p.devBuy > 0n) throw new Error("A first buy at launch needs a HYPE pairing; buy it privately right after the launch instead.");
   const { launchFee } = await launchCost(pub, p.devBuy);
   const amount = launchFee + p.devBuy === 0n ? 0n : grossFor(launchFee + p.devBuy, await exitFeeBps(pub));
   if (amount === 0n) throw new Error("Montra's launch is free and there's no first buy: nothing to pay from the note.");
@@ -788,7 +803,7 @@ export async function sendEscrowLaunch(core: GloamCore, x: PreparedLaunch, onSta
   const info = await tokenInfo(pub, token);
   const splitter = ev.splitter as Address;
   return {
-    k: x.k, token, poolId: info.poolId, hook: info.hook, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter,
+    k: x.k, token, poolId: info.poolId, hook: info.hook, quote: info.quote, box: ev.box as Address, splitter: splitter === zeroAddress ? undefined : splitter,
     destination: x.destination, dev: x.dev, symbol: info.symbol, name: info.name, launchTx,
   };
 }
@@ -805,13 +820,50 @@ export async function launchExit(core: GloamCore, launcher: Address, key: Launch
   return (await core.config.submit({ kind: "montraLaunch", to: launcher, data: encodeFunctionData({ abi: LAUNCHER_ABI, functionName: "exit", args: [key, to, signature] }) } as never)) as Hex;
 }
 
+/**
+ * Sell `shareBps` of the first buy's tokens still at the launch address (10,000 for all), through Montra's own router,
+ * the proceeds paid straight to the launch's receive address and shielded into the private balance. The launch
+ * address signs (its key comes from the seed, so this works on any device); it pays the gas from what it kept.
+ */
+export async function sellDevTokens(core: GloamCore, acct: FeeAccount, l: PrivateLaunch, shareBps = 10_000, onStatus: Status = () => {}): Promise<{ sold: bigint; collected: bigint }> {
+  const pub = core.config.publicClient as PublicClient;
+  const op = devAccount(core, l.k);
+  const held = await devBalance(pub, l);
+  const sold = (held * BigInt(shareBps)) / 10_000n;
+  if (sold === 0n) throw new Error("No first-buy tokens left at the launch address.");
+  const { router } = await montraAddresses(pub);
+  const info = await tokenInfo(pub, l.token);
+  const n = feeRouteIndex(l.k);
+  const to = await acct.receiveAddress(n);
+  await gasFor(core, op.address, 400_000n, onStatus);
+  const w = seedWallet(pub, op);
+  onStatus(`Selling ${info.symbol} from the launch address`);
+  const send = async (data: Hex, target: Address) => {
+    const hash = await w.sendTransaction({ account: op, chain: pub.chain, to: target, data } as never);
+    const rc = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
+    if (rc.status !== "success") throw new Error("The sale failed; the tokens are still at the launch address.");
+  };
+  await send(encodeFunctionData({ abi: ERC20_MOVE, functionName: "approve", args: [router, sold] }), l.token);
+  const deadline = (await pub.getBlock()).timestamp + 600n;
+  const minAmountOut = ((await quote(pub, info, false, sold)) * 97n) / 100n; // 3% slippage at most
+  await send(encodeFunctionData({ abi: ABI.router, functionName: "swapExactIn", args: [{ key: info.key, zeroForOne: !info.buyZeroForOne, amountIn: sold, minAmountOut, recipient: to, deadline }] }), router);
+  onStatus("Moving it into your private balance");
+  let collected = 0n;
+  if (info.quote.toLowerCase() === HYPE) {
+    const b = await pub.getBalance({ address: to });
+    await acct.collectReceived(n, onStatus);
+    collected = b - (await pub.getBalance({ address: to }));
+  } else collected = await collectAsset(acct as never, n, info.quote, onStatus);
+  return { sold, collected };
+}
+
 /** The first buy's tokens still at a launch's dev address. */
 export async function devBalance(pub: PublicClient, l: Pick<PrivateLaunch, "token" | "dev">): Promise<bigint> {
   return (await pub.readContract({ address: l.token, abi: ERC20_MOVE, functionName: "balanceOf", args: [l.dev] })) as bigint;
 }
 
 /** A fee box's money: still in Montra, sitting in the box, and waiting at its destination for the creator to collect. */
-export async function feeBoxView(pub: PublicClient, l: Pick<PrivateLaunch, "box" | "hook" | "poolId" | "splitter" | "destination">): Promise<{ owed: bigint; inBox: bigint; waiting: bigint }> {
+export async function feeBoxView(pub: PublicClient, l: Pick<PrivateLaunch, "box" | "hook" | "poolId" | "splitter" | "destination"> & { quote?: Address }): Promise<{ owed: bigint; inBox: bigint; waiting: bigint }> {
   const { lens } = await montraAddresses(pub);
   const pool = (await pub.readContract({ address: lens, abi: ABI.lens, functionName: "creatorClaimable", args: [l.hook, l.poolId] })) as bigint;
   let owed = pool;
@@ -824,7 +876,9 @@ export async function feeBoxView(pub: PublicClient, l: Pick<PrivateLaunch, "box"
     const i = recipients.findIndex((a) => a.toLowerCase() === l.box.toLowerCase());
     owed = o + (i < 0 ? 0n : (pool * BigInt(shares[i])) / 10_000n);
   }
-  const [inBox, waiting] = await Promise.all([pub.getBalance({ address: l.box }), pub.getBalance({ address: l.destination })]);
+  // a token pairing's fees come in the token (KNTQ, USDC), a HYPE pairing's in HYPE
+  const held = (a: Address) => (!l.quote || l.quote.toLowerCase() === HYPE ? pub.getBalance({ address: a }) : (pub.readContract({ address: l.quote, abi: ERC20_MOVE, functionName: "balanceOf", args: [a] }) as Promise<bigint>));
+  const [inBox, waiting] = await Promise.all([held(l.box), held(l.destination)]);
   return { owed, inBox, waiting };
 }
 
@@ -861,6 +915,7 @@ async function gasFor(core: GloamCore, op: Address, gas: bigint, onStatus: Statu
  */
 export async function claimFeeBox(core: GloamCore, acct: FeeAccount, l: PrivateLaunch, onStatus: Status = () => {}): Promise<{ claimed: bigint; refund: bigint; collected: bigint }> {
   const pub = core.config.publicClient as PublicClient;
+  if (l.quote && l.quote.toLowerCase() !== HYPE) return claimTokenFeeBox(core, acct, l, onStatus);
   const v = await feeBoxView(pub, l);
   const gp = await pub.getGasPrice();
   const op = devAccount(core, l.k);
@@ -897,6 +952,35 @@ export async function claimFeeBox(core: GloamCore, acct: FeeAccount, l: PrivateL
   await acct.collectReceived(n, onStatus);
   const collected = waiting - (await pub.getBalance({ address: l.destination }));
   return { claimed, refund: claimed > 0n ? refund : 0n, collected };
+}
+
+/**
+ * claimFeeBox for a token pairing (KNTQ, USDC): the box holds no HYPE to refund gas from, so the launch address sends
+ * the open claim() and sweep(token) itself, paying their gas (topped up from the private balance when short), and the
+ * token at the receive address is shielded into the private balance (collectAsset).
+ */
+async function claimTokenFeeBox(core: GloamCore, acct: FeeAccount, l: PrivateLaunch, onStatus: Status): Promise<{ claimed: bigint; refund: bigint; collected: bigint }> {
+  const pub = core.config.publicClient as PublicClient;
+  const v = await feeBoxView(pub, l);
+  let claimed = 0n;
+  if (v.owed + v.inBox > 0n) {
+    onStatus("Claiming your creator fees from the fee box");
+    const op = devAccount(core, l.k);
+    await gasFor(core, op.address, BOX_CLAIM_GAS + 120_000n, onStatus);
+    const w = seedWallet(pub, op);
+    const before = v.waiting;
+    for (const data of [encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "claim" }), encodeFunctionData({ abi: FEE_BOX_ABI, functionName: "sweep", args: [l.quote] })]) {
+      const hash = await w.sendTransaction({ account: op, chain: pub.chain, to: l.box, data } as never);
+      const rc = await pub.waitForTransactionReceipt({ hash, timeout: 300_000 });
+      if (rc.status !== "success") throw new Error("The fee claim failed.");
+    }
+    claimed = (await feeBoxView(pub, l)).waiting - before;
+  } else if (v.waiting === 0n) throw new Error("Nothing to claim yet.");
+  const n = await destinationIndex(acct, l);
+  if (n === undefined) return { claimed, refund: 0n, collected: 0n };
+  onStatus("Moving your fees into your private balance");
+  const collected = await collectAsset(acct as never, n, l.quote, onStatus);
+  return { claimed, refund: 0n, collected };
 }
 
 /**
@@ -947,7 +1031,7 @@ export async function recoverLaunches(pub: PublicClient, launcher: Address, core
       const box = e.box as Address;
       const destination = (await pub.readContract({ address: box, abi: FEE_BOX_ABI, functionName: "destination" })) as Address;
       const splitter = e.splitter as Address;
-      out.push({ k, token, poolId: info.poolId, hook: info.hook, box, splitter: splitter === zeroAddress ? undefined : splitter, destination, dev: devAccount(core, k).address, symbol: info.symbol, name: info.name, launchTx: l.transactionHash! });
+      out.push({ k, token, poolId: info.poolId, hook: info.hook, quote: info.quote, box, splitter: splitter === zeroAddress ? undefined : splitter, destination, dev: devAccount(core, k).address, symbol: info.symbol, name: info.name, launchTx: l.transactionHash! });
     }
   }
   return out;
