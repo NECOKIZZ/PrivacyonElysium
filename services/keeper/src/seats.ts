@@ -160,12 +160,11 @@ export function createSeatRelay(o: SeatRelayOptions) {
   /** Did the vault pay this very seat: an Unshield of the key's note, in HYPE, to the key's own account? */
   async function paid(vault: Address, k: { nullifier: Hex }, account: Address): Promise<boolean> {
     if (funded.has(lc(account))) return true;
-    const logs = await pub.getLogs({
-      address: vault,
-      topics: [UNSHIELD_TOPIC, k.nullifier, pad(zeroAddress), pad(account)],
-      fromBlock: 0n,
-      toBlock: "latest",
-    } as never);
+    // a raw eth_getLogs: viem's getLogs filters by event and args, and would drop a plain topics filter
+    const logs = (await pub.request({
+      method: "eth_getLogs",
+      params: [{ address: vault, topics: [UNSHIELD_TOPIC, k.nullifier, pad(zeroAddress), pad(account)], fromBlock: "0x0", toBlock: "latest" }],
+    } as never)) as unknown[];
     // the recipient is the key's own account, which binds every field of the key (amount included): a key made up
     // around someone else's note can't name an account that note paid. (The logged amount is after the vault's fee.)
     const ok = (logs as unknown[]).length > 0;
