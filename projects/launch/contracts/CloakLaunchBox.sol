@@ -79,6 +79,11 @@ contract CloakLaunchBox {
         pullData = pull_;
     }
 
+    /** The implementation itself is never a box: clones start with empty storage, this copy starts taken. */
+    constructor() {
+        launcher = address(0xdead);
+    }
+
     receive() external payable {}
 
     /** Pull the fees and forward everything to the destination. Anyone may call. */

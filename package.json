@@ -21,6 +21,8 @@
     "build:launcher": "node scripts/build-feebox.mjs",
     "test:ascend:probe": "NODE_USE_ENV_PROXY=1 tsx test/ascend-probe.fork.ts",
     "build:trade": "node scripts/build-trade.mjs",
+    "build:launch": "node scripts/build-launch.mjs",
+    "test:launch": "NODE_USE_ENV_PROXY=1 tsx test/launcher-v2.fork.ts",
     "test:keeper-http": "tsx test/keeper-http.check.ts",
     "test:trade": "NODE_USE_ENV_PROXY=1 tsx test/trade.fork.ts",
     "keeper": "npm start -w services/keeper",
