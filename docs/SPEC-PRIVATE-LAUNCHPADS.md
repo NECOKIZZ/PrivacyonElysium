@@ -32,6 +32,10 @@ Rules this build keeps:
 
 ### 2.2 Ascend
 
+App: app.ascendlaunch.xyz (live), docs: docs.ascendlaunch.xyz. Both refuse automated reads (403 behind
+Cloudflare), so everything below comes from the chain and Ascend's verified source; the docs' answers to section 9's
+Ascend questions are still to be read by hand.
+
 - **AscendLaunchpadV5** `0xe0DE…A8EC`, verified source, MIT **(source)**. It is the v4 hook itself; about 6,150 pools
   carry it, on the same PoolManager as Montra **(chain)**. Not paused **(chain)**.
 - **Launch only through Ascend's EscrowFactory** `0x63f6…4d19` (`launch` from anything else reverts
