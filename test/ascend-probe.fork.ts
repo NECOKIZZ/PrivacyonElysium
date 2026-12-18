@@ -191,7 +191,7 @@ try {
   check(p0h === parseEther("3"), `Alice's private balance: ${formatEther(p0h)} HYPE (her only public step)`);
   const rescue = privateKeyToAccount(generatePrivateKey()).address;
   const now = (await pub.getBlock()).timestamp;
-  const seat = await openSeat(core, { amount: parseEther("2"), fallbackTo: rescue, exitAfter: now + 30n * 86_400n, game: router });
+  const seat = await openSeat(core, { amount: parseEther("2"), fallbackTo: rescue, days: 30, game: router });
   await wait(seat.txHash as Hex);
   const seatHype = await pub.getBalance({ address: seat.account });
   check(seatHype === seat.arrived, `a seat ${seat.account} holds ${formatEther(seatHype)} HYPE (2 HYPE less the vault's exit fee)`);

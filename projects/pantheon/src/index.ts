@@ -12,7 +12,7 @@
  */
 import { decodeFunctionData, encodeFunctionData, encodePacked, keccak256, parseAbi, parseEther, parseEventLogs, toHex, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { CLOAK_GLOAM_BIDS_ABI, type GloamCore } from "@cloakely/sdk";
-import { PRIVACY, exitAfterFor, grossFor, openSeat, returnSeat, seatCall, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status } from "@privacy-for-elysium/eloscape";
+import { PRIVACY, grossFor, openSeat, returnSeat, seatCall, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status } from "@privacy-for-elysium/eloscape";
 
 /** Pantheon's LP pool on Elysium mainnet: it names the live engine (`engine()`), and labels every Pantheon seat. */
 export const PANTHEON_POOL = "0x9d73f372666fedce9c91baa751c5eefdbd55ecdc" as Address;
@@ -309,7 +309,7 @@ export async function openPrivately(core: GloamCore, p: OpenInput, plan: SeatPla
   if (feeHype < m.fee) throw new Error("Not enough HYPE for Pantheon's execution fee.");
 
   const exclude = new Set<bigint>();
-  const seat = await openSeat(core, { amount: grossFor(feeHype), fallbackTo: plan.fallbackTo, exitAfter: exitAfterFor(p.days ?? POSITION_DAYS), game: PANTHEON_POOL, exclude }, onStatus);
+  const seat = await openSeat(core, { amount: grossFor(feeHype), fallbackTo: plan.fallbackTo, days: p.days ?? POSITION_DAYS, game: PANTHEON_POOL, exclude }, onStatus);
   plan.onSeat?.(seat);
   await sendUsdc(core, seat.account, p.collateral, exclude, onStatus);
   onStatus("Waiting for the seat's margin to land");

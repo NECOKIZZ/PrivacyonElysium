@@ -4,7 +4,7 @@
  */
 import { GloamPrivate, fromJson, gloamProvers as sdkProvers, gloamRelaySubmitter, toJson, type GloamCore, type GloamCoreConfig } from "@cloakely/sdk";
 import type { WalletClient } from "viem";
-import { HYPE, PRIVACY, fallbackIndex, privacyUnlockConfig, type Seat } from "@privacy-for-elysium/eloscape";
+import { HYPE, PRIVACY, deriveNotes, fallbackIndex, privacyUnlockConfig, recoverNotes, type Seat } from "@privacy-for-elysium/eloscape";
 import { CHAIN, RELAY_URL, publicClient } from "./wallet";
 
 let provers: GloamCoreConfig["provers"] | null = null;
@@ -52,7 +52,11 @@ export async function unlockPrivate(wallet: WalletClient, relay: string = RELAY_
       save: (r) => recs.save(toJson(r)),
     },
   });
+  // every note this app makes is rebuilt from the seed and the chain if its memo never goes out (notes.ts)
+  deriveNotes(priv as never);
   await seedFromKeeper(priv);
+  // and any such note a lost or closed device left behind is found again, in the background
+  void recoverNotes(priv as never).catch(() => 0);
   return { priv, core: priv.cores[0], address: who };
 }
 

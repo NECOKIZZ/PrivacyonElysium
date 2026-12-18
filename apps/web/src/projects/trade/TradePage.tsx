@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatUnits, isAddress, parseEther, parseUnits, type Address, type WalletClient } from "viem";
 import { fromJson, toJson } from "@cloakely/sdk";
 import {
-  HYPE, KNTQ, PAY_ASSETS, TRADE_DAYS, TRADE_ROUTER, USDC, buyPrivately, bringHome, findMarket, positionView, quote, quoteHops, recoverPositions, rescueAfterTimeout, rollOver, sellFromRescue,
+  HYPE, KNTQ, PAY_ASSETS, TRADE_DAYS, TRADE_ROUTER, USDC, buyPrivately, bringHome, findMarket, positionView, quote, quoteHops, recoverPositions, rescueAfterTimeout, rollOver, routersOf, sellFromRescue,
   sellPrivately, type FoundPosition, type Market, type Position, type TradeAccount, type TradeSetup,
 } from "@privacy-for-elysium/trade";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
@@ -174,7 +174,7 @@ export function TradePage() {
       if (!SETUP) return;
       // holdings this device doesn't know (a new device, cleared storage): found again from the chain
       (async () => {
-        const found = await recoverPositions(u.priv as unknown as TradeAccount, SETUP.router, { logChunk: 5_000_000n });
+        const found = await recoverPositions(u.priv as unknown as TradeAccount, routersOf(SETUP), { logChunk: 5_000_000n });
         const bk = tradeBook(u.address);
         const b = bk.load();
         const known = new Set(b.positions.map(idOf));

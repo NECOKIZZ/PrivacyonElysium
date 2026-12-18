@@ -143,9 +143,10 @@ contract CloakLaunchBox {
     function _pull() private {
         if (pad == address(0)) return;
         uint256 g = gasleft();
-        (bool ok,) = pad.delegatecall(abi.encodeCall(ICloakPad.pull, (pullData)));
-        // a pull that ran out of gas (at most 1/64 left) fails the claim, rather than skipping the fees
-        if (!ok && gasleft() <= g / 63) revert OutOfGas();
+        (bool ok, bytes memory ret) = pad.delegatecall(abi.encodeCall(ICloakPad.pull, (pullData)));
+        // a pull that ran out of gas fails the claim, rather than skipping the fees: here (at most 1/64 left), or
+        // deeper in the launchpad's own call, which the pad reports as OutOfGas() (the same error as this one)
+        if (!ok && (gasleft() <= g / 63 || (ret.length == 4 && bytes4(ret) == OutOfGas.selector))) revert OutOfGas();
         if (wrapped != address(0)) {
             uint256 w = IERC20Box(wrapped).balanceOf(address(this));
             if (w > 0) IWrappedBox(wrapped).withdraw(w);

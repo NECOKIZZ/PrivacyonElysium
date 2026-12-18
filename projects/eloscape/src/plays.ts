@@ -13,7 +13,6 @@ import type { GloamCore } from "@cloakely/sdk";
 import { ELOSCAPE } from "./config.js";
 import { GRID, MIN_DEPLOY, autoFixedCall, autoRandomCall, claimAllCall, deployCall, liveRound, owed, stopAutoCall } from "./game.js";
 import { eloSwapWorth, payEloGas, swapHeldElo } from "./elo.js";
-import { exitAfterFor } from "./recover.js";
 import { openSeat, returnSeat, seatCall, sendSeatCall, signSeatCall, type ReceiveRoute, type Seat, type SignedSeatCall, type Status } from "./seat.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -34,7 +33,7 @@ export interface SeatOptions {
 const seatParams = async (o: SeatOptions, amount: bigint, exclude?: Set<bigint>) => ({
   amount,
   fallbackTo: o.fallbackTo,
-  exitAfter: exitAfterFor(o.exitAfterDays ?? 7),
+  days: o.exitAfterDays ?? 7,
   game: ELOSCAPE.game,
   exclude,
 });

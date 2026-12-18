@@ -9,7 +9,12 @@
  *    account, which shields what arrives. Its controller key comes from the seed too.
  *  - Everything is found again from the seed alone (recoverLaunches): the launcher's Launched events are filtered by
  *    each k's controller *and* its launch address, so a launch someone faked under a creator's controller is skipped.
+ *    The fee notes are derived like every note of the account (eloscape's notes.ts): recoverNotes finds them.
  *  - Receive-address indexes are hashed from the seed and k, so the indexes seen on chain don't count launches.
+ *  - Safe to retry: the k-th launch's box salt comes from the seed too, so a retry after an unclear failure finds the
+ *    launch that landed (or can only make that same box, which fails) and never launches or pays twice.
+ *  - Only our own pads: the launcher and each launchpad's pad come from the committed list (DEPLOYMENTS), checked by
+ *    address on the launcher; a pad someone else got listed is never used, whatever its name.
  *
  * The launchpad modules (pads/montra.ts, ascend.ts, kalos.ts) turn the creator's choices into a PadLaunch; everything
  * here works the same for each. Checked on a fork of Elysium mainnet (test/launch-client.fork.ts).
@@ -20,7 +25,9 @@ import {
 } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { GloamCore } from "@cloakely/sdk";
-import { HYPE, collectAsset, exitFeeBps, grossFor, recoverCollected, vaultTakes, type Status } from "@privacy-for-elysium/eloscape";
+import {
+  DEPLOYMENTS, HYPE, collectAsset, deriveNotes, exitFeeBps, grossFor, vaultTakes, type LauncherDeployment, type LaunchpadName, type NoteAccount, type Status,
+} from "@privacy-for-elysium/eloscape";
 import build from "./contracts.json";
 import type { PadLaunch, PadName } from "./types.js";
 
@@ -35,15 +42,17 @@ export const BOX_ABI = C.CloakLaunchBox.abi;
 const PAD_ABI = parseAbi(["function name() view returns (string)"]);
 const ERC20 = parseAbi(["function balanceOf(address) view returns (uint256)"]);
 
-/** Cloak's launchers on Elysium mainnet, newest first: none deployed yet (deployLauncher). Recovery scans them all. */
-export const LAUNCHERS: Address[] = [];
+/** Our launchers on Elysium mainnet, newest first, with their pads (DEPLOYMENTS). Recovery scans them all. */
+export const LAUNCHERS: LauncherDeployment[] = DEPLOYMENTS.launchers;
 
 /** Launch indexes k with no launch for this many in a row end a recovery scan. */
 const RECOVER_GAP = 5;
-/** Gas a box claim costs at most (the launchpad's claim, unwrapping, the forward and the refund). */
+/** The most gas a claim is given (only what's used is paid); a launch address keeps enough for CLAIMS_KEPT of them. */
+export const CLAIM_GAS_LIMIT = 3_000_000n;
+/** The least gas a box claim is tried with (the launchpad's claim, unwrapping, the forward and the refund). */
 export const BOX_CLAIM_GAS = 400_000n;
-/** Claims a launch address keeps gas for, on top of its launch. */
-export const CLAIMS_KEPT = 4n;
+/** Claims a launch address keeps gas for, on top of its launch, each at the gas a claim may be given (CLAIM_GAS_LIMIT). */
+export const CLAIMS_KEPT = 2n;
 /** Gas price headroom: what a launch address is funded with is priced at twice today's gas price. */
 const GAS_HEADROOM = 2n;
 /** A HYPE claim runs only when it brings at least 1.5 times its gas. */
@@ -63,6 +72,8 @@ const seedKey = (core: GloamCore, tag: string, k: number) => privateKeyToAccount
 export const boxController = (core: GloamCore, k: number): PrivateKeyAccount => seedKey(core, "cloak-launch-controller-v2", k);
 /** The k-th launch's own address: sends the launch and the claims, keeps the first buy's tokens. */
 export const devAccount = (core: GloamCore, k: number): PrivateKeyAccount => seedKey(core, "cloak-launch-dev-v2", k);
+/** The k-th launch's salt: fixed by the seed, so a retry can only ever make the same box (and token). */
+export const launchSalt = (core: GloamCore, k: number): Hex => toHex(seedHash(core, "cloak-launch-salt-v2", BigInt(k)), { size: 32 });
 
 /** Receive-address indexes for fee boxes live above this (well clear of every other app's indexes). */
 export const ROUTE_BASE = 2 ** 41;
@@ -75,7 +86,7 @@ export const routeIndex = (core: GloamCore, k: number, j = 0): number => ROUTE_B
 // ── the private account ────────────────────────────────────────────────────────────────────────────────────────
 
 /** What launching needs from the private account (the SDK's GloamPrivate). */
-export interface LaunchAccount {
+export interface LaunchAccount extends NoteAccount {
   cores: GloamCore[];
   receiveAddress(n: number): Promise<Address>;
   collectReceived(n: number, onStatus?: Status): Promise<unknown[]>;
@@ -107,10 +118,11 @@ export async function fundFromPrivate(core: GloamCore, to: Address, want: bigint
 
 async function gasFor(core: GloamCore, op: Address, gas: bigint, onStatus: Status): Promise<void> {
   const pub = core.config.publicClient as PublicClient;
-  const need = (await pub.getGasPrice()) * GAS_HEADROOM * gas;
-  if ((await pub.getBalance({ address: op })) >= need) return;
+  const gp = (await pub.getGasPrice()) * GAS_HEADROOM;
+  if ((await pub.getBalance({ address: op })) >= gp * gas) return;
   onStatus("Topping up the launch address's gas");
-  await fundFromPrivate(core, op, need * CLAIMS_KEPT, onStatus);
+  // enough for this and the next claims, so each claim doesn't need a cash out of its own
+  await fundFromPrivate(core, op, gp * (gas > CLAIM_GAS_LIMIT * CLAIMS_KEPT ? gas : CLAIM_GAS_LIMIT * CLAIMS_KEPT), onStatus);
 }
 
 // ── the launcher ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -121,46 +133,63 @@ export async function launcherPads(pub: PublicClient, launcher: Address): Promis
   return Promise.all(
     Array.from({ length: n }, async (_, id) => {
       const pad = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "pads", args: [BigInt(id)] })) as Address;
-      return { id, pad, name: (await pub.readContract({ address: pad, abi: PAD_ABI, functionName: "name" })) as string };
+      return { id, pad, name: (await pub.readContract({ address: pad, abi: PAD_ABI, functionName: "name" }).catch(() => "?")) as string };
     }),
   );
 }
 
-export async function padIdOf(pub: PublicClient, launcher: Address, name: PadName): Promise<number> {
-  const p = (await launcherPads(pub, launcher)).find((x) => x.name === name);
-  if (!p) throw new Error(`${name} isn't listed on this launcher yet.`);
+/**
+ * The id of our pad for a launchpad on this launcher: the pad at the address in our list, never one picked by the name
+ * it reports (anyone can get a pad named "Kalos" queued and, 48 hours later, listed).
+ */
+export async function padIdOf(pub: PublicClient, launcher: LauncherDeployment, name: PadName): Promise<number> {
+  const want = launcher.pads[name];
+  if (!want) throw new Error(`${name} isn't available for private launches yet.`);
+  const p = (await launcherPads(pub, launcher.address)).find((x) => x.pad.toLowerCase() === want.toLowerCase());
+  if (!p) throw new Error(`${name} isn't listed on the launcher yet.`);
   return p.id;
 }
 
+/** The launchpad a pad of ours is for, or undefined for a pad that isn't ours. */
+const padNameOf = (launcher: LauncherDeployment, pad: Address): LaunchpadName | undefined =>
+  (Object.entries(launcher.pads) as [LaunchpadName, Address][]).find(([, a]) => a.toLowerCase() === pad.toLowerCase())?.[0];
+
 /**
- * Deploy the launcher and the pads named (once per chain), listing them at once (before any launch). Pads added later
- * go through queuePad and the 48-hour wait. `admin` should be a multisig.
+ * Deploy the launcher and the pads named (once per chain): every pad is listed while the launcher is still closed
+ * (nobody can launch, so nobody can force a pad into the 48-hour queue), checked, and then the launcher is opened.
+ * The admin is then offered to `admin` (a multisig), which accepts it. Returns the entry for DEPLOYMENTS.
  */
 export async function deployLauncher(
   wallet: WalletClient,
   pub: PublicClient,
   admin: Address,
   pads: { name: "MontraPad" | "AscendPad" | "KalosPad"; args: (launcher: Address) => unknown[] }[],
-): Promise<{ launcher: Address; pads: Address[] }> {
-  const dep = async (name: string, args: unknown[]) => {
-    const hash = await wallet.deployContract({ abi: C[name].abi, bytecode: C[name].bytecode, args, account: wallet.account!, chain: pub.chain } as never);
+): Promise<LauncherDeployment> {
+  const send = async (hash: Hex) => {
     const rc = await pub.waitForTransactionReceipt({ hash });
+    if (rc.status !== "success") throw new Error(`Deployment step failed (${hash}).`);
+    return rc;
+  };
+  const dep = async (name: string, args: unknown[]) => {
+    const rc = await send(await wallet.deployContract({ abi: C[name].abi, bytecode: C[name].bytecode, args, account: wallet.account!, chain: pub.chain } as never));
     if (!rc.contractAddress) throw new Error(`${name} didn't deploy.`);
     return rc.contractAddress;
   };
+  const call = (functionName: string, args: unknown[] = []) =>
+    wallet.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName, args, account: wallet.account!, chain: pub.chain } as never).then(send);
   const launcher = await dep("CloakLauncher", [wallet.account!.address]);
-  const out: Address[] = [];
+  const out: LauncherDeployment = { address: launcher, pads: {} };
   for (const p of pads) {
     const pad = await dep(p.name, p.args(launcher));
-    const h = await wallet.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "queuePad", args: [pad], account: wallet.account!, chain: pub.chain } as never);
-    await pub.waitForTransactionReceipt({ hash: h });
-    out.push(pad);
+    await call("queuePad", [pad]);
+    out.pads[p.name.replace(/Pad$/, "") as LaunchpadName] = pad;
   }
-  if (admin.toLowerCase() !== wallet.account!.address.toLowerCase()) {
-    const h = await wallet.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "offerAdmin", args: [admin], account: wallet.account!, chain: pub.chain } as never);
-    await pub.waitForTransactionReceipt({ hash: h });
-  }
-  return { launcher, pads: out };
+  const listed = await launcherPads(pub, launcher);
+  if (listed.length !== pads.length || Object.values(out.pads).some((a) => !listed.some((x) => x.pad.toLowerCase() === a!.toLowerCase())))
+    throw new Error("The pads aren't all listed; the launcher was left closed.");
+  await call("open");
+  if (admin.toLowerCase() !== wallet.account!.address.toLowerCase()) await call("offerAdmin", [admin]);
+  return out;
 }
 
 /** Constructor arguments of each pad on Elysium mainnet. */
@@ -193,43 +222,68 @@ export interface PrivateLaunch {
 /** What a launch costs: the HYPE it sends, the gas its address keeps (launch and claims), and the note that pays it. */
 export async function launchCost(pub: PublicClient, l: PadLaunch): Promise<{ value: bigint; gas: bigint; cashOut: bigint; note: bigint }> {
   const [gp, feeBps] = await Promise.all([pub.getGasPrice(), exitFeeBps(pub)]);
-  const gas = gp * GAS_HEADROOM * (l.gas + BOX_CLAIM_GAS * CLAIMS_KEPT);
+  const gas = gp * GAS_HEADROOM * (l.gas + CLAIM_GAS_LIMIT * CLAIMS_KEPT);
   const cashOut = l.value + gas;
   return { value: l.value, gas, cashOut, note: grossFor(cashOut, feeBps) };
 }
 
 /**
- * Launch privately: cash out the cost to the k-th launch address (skipped when an earlier try already funded it),
- * which calls the launcher. If the launch fails the HYPE waits at the launch address: try again with the same k, or
- * bring it back with reclaimLaunchAddress.
+ * The k-th launch on this launcher, if it landed: its Launched event with k's controller, sent by k's launch address.
+ * A launch someone else sent under this controller is skipped.
  */
-export async function launchPrivate(core: GloamCore, acct: LaunchAccount, launcher: Address, l: PadLaunch, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
+export async function findLaunch(pub: PublicClient, core: GloamCore, launcher: LauncherDeployment, k: number, fromBlock = 0n): Promise<PrivateLaunch[]> {
+  const controller = boxController(core, k).address;
+  const dev = devAccount(core, k).address;
+  const logs = await pub.getContractEvents({ address: launcher.address, abi: LAUNCHER_ABI, eventName: "Launched", args: { controller, sender: dev } as never, fromBlock });
+  const out: PrivateLaunch[] = [];
+  for (const log of logs) {
+    const e = log.args as unknown as Record<string, unknown>;
+    // the filter is on indexed topics; check again in case a node ignores it
+    if ((e.controller as string).toLowerCase() !== controller.toLowerCase() || (e.sender as string).toLowerCase() !== dev.toLowerCase()) continue;
+    const box = e.box as Address;
+    const [destination, asset, wrapped, pad] = (await Promise.all(
+      (["destination", "feeAsset", "wrapped", "pad"] as const).map((f) => pub.readContract({ address: box, abi: BOX_ABI, functionName: f })),
+    )) as [Address, Address, Address, Address];
+    // fees in wrapped HYPE (Ascend's WHYPE) are unwrapped by the box: they arrive as HYPE
+    const feeAsset = wrapped !== zeroAddress && wrapped.toLowerCase() === asset.toLowerCase() ? zeroAddress : asset;
+    out.push({ k, launcher: launcher.address, pad: padNameOf(launcher, pad) ?? "unknown", padId: Number(e.padId), token: e.token as Address, poolId: e.poolId as Hex, box, feeAsset, destination, dev, launchTx: log.transactionHash! });
+  }
+  return out;
+}
+
+/**
+ * Launch privately: cash out the cost to the k-th launch address (skipped when an earlier try already funded it),
+ * which calls the launcher. Safe to retry with the same k after any failure: a launch that already landed is
+ * returned as it is (nothing is paid again), a send still pending is waited for, and if the launch failed its HYPE
+ * waits at the launch address for the retry (or reclaimLaunchAddress).
+ */
+export async function launchPrivate(core: GloamCore, acct: LaunchAccount, launcher: LauncherDeployment, l: PadLaunch, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
+  deriveNotes(acct);
   const pub = core.config.publicClient as PublicClient;
+  const op = devAccount(core, k);
+  const [latest, pending] = await Promise.all([pub.getTransactionCount({ address: op.address }), pub.getTransactionCount({ address: op.address, blockTag: "pending" })]);
+  if (pending > latest) throw new Error("This launch's last send is still pending; try again in a minute.");
+  const done = await findLaunch(pub, core, launcher, k);
+  if (done.length) return done[0];
   if (!(await vaultTakes(pub, l.feeAsset))) throw new Error("This pairing can't be launched privately: its creator fees couldn't come back into the private balance.");
   const padId = await padIdOf(pub, launcher, l.pad);
-  const op = devAccount(core, k);
   const controller = boxController(core, k).address;
   const destination = await acct.receiveAddress(routeIndex(core, k));
-  const salt = toHex(crypto.getRandomValues(new Uint8Array(32)));
-  const box = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller, op.address, salt] })) as Address;
+  const salt = launchSalt(core, k);
+  const box = (await pub.readContract({ address: launcher.address, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller, op.address, salt] })) as Address;
+  if ((await pub.getCode({ address: box }))?.length) throw new Error("This launch index was already used; use the next one (nextLaunchIndex).");
   const args = [BigInt(padId), l.params(box), { controller, destination }, salt] as const;
   const cost = await launchCost(pub, l);
 
   await fundFromPrivate(core, op.address, cost.cashOut, onStatus);
   onStatus(`Launching on ${l.pad}`);
-  const { request } = await pub.simulateContract({ account: op, address: launcher, abi: LAUNCHER_ABI, functionName: "launch", args: args as never, value: l.value, gas: l.gas });
+  const { request } = await pub.simulateContract({ account: op, address: launcher.address, abi: LAUNCHER_ABI, functionName: "launch", args: args as never, value: l.value, gas: l.gas });
   const launchTx = await seedWallet(pub, op).writeContract(request as never);
   const rc = await pub.waitForTransactionReceipt({ hash: launchTx, timeout: 300_000 });
   if (rc.status !== "success") throw new Error("The launch failed; its HYPE is waiting at the launch address. Launch again to use it.");
-  for (const log of rc.logs) {
-    if (log.address.toLowerCase() !== launcher.toLowerCase()) continue;
-    try {
-      const e = decodeEventLog({ abi: LAUNCHER_ABI, data: log.data, topics: log.topics }) as unknown as { eventName: string; args: Record<string, unknown> };
-      if (e.eventName !== "Launched") continue;
-      return { k, launcher, pad: l.pad, padId, token: e.args.token as Address, poolId: e.args.poolId as Hex, box: e.args.box as Address, feeAsset: l.feeAsset, destination, dev: op.address, launchTx };
-    } catch {}
-  }
-  throw new Error("The launch didn't go through.");
+  const found = await findLaunch(pub, core, launcher, k, rc.blockNumber);
+  if (!found.length) throw new Error("The launch didn't go through.");
+  return found[0];
 }
 
 // ── fees ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -249,9 +303,6 @@ export async function feeView(pub: PublicClient, l: Pick<PrivateLaunch, "box" | 
   ]);
   return { claimable: isHype(l.feeAsset) ? sim[0] : sim[1], waiting };
 }
-
-/** Gas a claim is given when it's sent by the launch address itself (only what's used is paid). */
-const CLAIM_GAS_LIMIT = 3_000_000n;
 
 /**
  * The gas a claim really needs. A plain estimate isn't enough: some launchpads (Ascend) swallow a call that ran out of
@@ -284,8 +335,11 @@ export async function destinationIndex(core: GloamCore, acct: LaunchAccount, l: 
  * sends the open claim and pays its gas. Then the receive address is shielded. What's already waiting there is
  * collected either way. A destination outside the private account is never collected here.
  */
-export async function claimFees(core: GloamCore, acct: LaunchAccount, l: PrivateLaunch, onStatus: Status = () => {}): Promise<{ claimed: bigint; refund: bigint; collected: bigint }> {
+export async function claimFees(core: GloamCore, acct: LaunchAccount, launch: PrivateLaunch, onStatus: Status = () => {}): Promise<{ claimed: bigint; refund: bigint; collected: bigint }> {
+  deriveNotes(acct);
   const pub = core.config.publicClient as PublicClient;
+  // where the box pays now (a repoint since this record was made moves it)
+  const l = { ...launch, destination: (await pub.readContract({ address: launch.box, abi: BOX_ABI, functionName: "destination" })) as Address };
   const n = await destinationIndex(core, acct, l);
   if (n === undefined) throw new Error("This fee box pays an address outside your private balance; claim it from there.");
   const op = devAccount(core, l.k);
@@ -338,6 +392,7 @@ export async function claimFees(core: GloamCore, acct: LaunchAccount, l: Private
  * controller, sent by the launch address.
  */
 export async function repointBox(core: GloamCore, acct: LaunchAccount, l: PrivateLaunch, j = 1, to?: Address): Promise<{ tx: Hex; destination: Address }> {
+  deriveNotes(acct);
   const pub = core.config.publicClient as PublicClient;
   if (!to && (j < 1 || j > REPOINTS_TRIED)) throw new Error(`Repoint to receive addresses 1 to ${REPOINTS_TRIED}.`);
   const destination = to ?? (await acct.receiveAddress(routeIndex(core, l.k, j)));
@@ -358,60 +413,39 @@ export async function repointBox(core: GloamCore, acct: LaunchAccount, l: Privat
 
 // ── recovery ───────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Has the k-th launch address ever been used: a send, or money waiting there? */
+const devUsed = async (pub: PublicClient, core: GloamCore, k: number) => {
+  const dev = devAccount(core, k).address;
+  return (await pub.getTransactionCount({ address: dev })) > 0 || (await pub.getBalance({ address: dev })) > 0n;
+};
+
 /**
  * Every launch this private account made, on every launcher given, from the chain alone: for k = 0, 1, 2, … the
- * Launched events with k's controller and sent by k's launch address, until RECOVER_GAP indexes in a row have none
- * (and no money waits at their launch address). A launch someone else sent under this controller is skipped.
+ * Launched events with k's controller and sent by k's launch address, until RECOVER_GAP indexes in a row were never
+ * used (no launch, no send, no money at the launch address). A launch someone else sent under this controller is
+ * skipped. The fee notes come back with recoverNotes (eloscape), like every other note.
  */
-export async function recoverLaunches(pub: PublicClient, core: GloamCore, launchers: Address[] = LAUNCHERS, fromBlock = 0n): Promise<PrivateLaunch[]> {
+export async function recoverLaunches(pub: PublicClient, core: GloamCore, launchers: LauncherDeployment[] = LAUNCHERS, fromBlock = 0n): Promise<PrivateLaunch[]> {
   const out: PrivateLaunch[] = [];
-  const names = new Map<string, string>();
   for (let k = 0, miss = 0; miss < RECOVER_GAP; k++) {
-    const controller = boxController(core, k).address;
-    const dev = devAccount(core, k).address;
     let found = 0;
     for (const launcher of launchers) {
-      const logs = await pub.getContractEvents({ address: launcher, abi: LAUNCHER_ABI, eventName: "Launched", args: { controller, sender: dev } as never, fromBlock });
-      for (const log of logs) {
-        const e = log.args as unknown as Record<string, unknown>;
-        // the filter is on indexed topics; check again in case a node ignores it
-        if ((e.controller as string).toLowerCase() !== controller.toLowerCase() || (e.sender as string).toLowerCase() !== dev.toLowerCase()) continue;
-        const box = e.box as Address;
-        const [destination, asset, wrapped, pad] = (await Promise.all(
-          (["destination", "feeAsset", "wrapped", "pad"] as const).map((f) => pub.readContract({ address: box, abi: BOX_ABI, functionName: f })),
-        )) as [Address, Address, Address, Address];
-        // fees in wrapped HYPE (Ascend's WHYPE) are unwrapped by the box: they arrive as HYPE
-        const feeAsset = wrapped !== zeroAddress && wrapped.toLowerCase() === asset.toLowerCase() ? zeroAddress : asset;
-        if (!names.has(pad)) names.set(pad, (await pub.readContract({ address: pad, abi: PAD_ABI, functionName: "name" }).catch(() => "?")) as string);
-        out.push({ k, launcher, pad: names.get(pad)!, padId: Number(e.padId), token: e.token as Address, poolId: e.poolId as Hex, box, feeAsset, destination, dev, launchTx: log.transactionHash! });
-        found++;
-      }
+      const ls = await findLaunch(pub, core, launcher, k, fromBlock);
+      out.push(...ls);
+      found += ls.length;
     }
-    // a funded launch address with no launch (a launch that failed) still counts: its HYPE must be found
-    if (found || (await pub.getBalance({ address: dev })) > 0n) miss = 0;
+    // a used launch address with no launch (one that failed, or was reclaimed) still counts: later k may follow it
+    if (found || (await devUsed(pub, core, k))) miss = 0;
     else miss++;
   }
   return out;
 }
 
-/**
- * Rebuild the notes of token fee sweeps whose sealed memo never went out (a device lost mid-sweep), for each launch
- * paid in a token: from its receive addresses (its own and its repoints) and the chain alone. Returns how many.
- */
-export async function recoverFeeSweeps(core: GloamCore, acct: LaunchAccount, launches: PrivateLaunch[]): Promise<number> {
-  let found = 0;
-  for (const l of launches) {
-    if (isHype(l.feeAsset)) continue;
-    for (let j = 0; j <= REPOINTS_TRIED; j++) found += await recoverCollected(acct, routeIndex(core, l.k, j), [l.feeAsset]);
-  }
-  return found;
-}
-
-/** The next unused k: after every launch and every launch address holding money. */
-export async function nextLaunchIndex(pub: PublicClient, core: GloamCore, launchers: Address[] = LAUNCHERS, fromBlock = 0n): Promise<number> {
+/** The next unused k: after every launch and every launch address ever used. */
+export async function nextLaunchIndex(pub: PublicClient, core: GloamCore, launchers: LauncherDeployment[] = LAUNCHERS, fromBlock = 0n): Promise<number> {
   const found = await recoverLaunches(pub, core, launchers, fromBlock);
   let k = found.length ? Math.max(...found.map((l) => l.k)) + 1 : 0;
-  while ((await pub.getBalance({ address: devAccount(core, k).address })) > 0n || (await pub.getTransactionCount({ address: devAccount(core, k).address })) > 0) k++;
+  while (await devUsed(pub, core, k)) k++;
   return k;
 }
 
@@ -423,6 +457,7 @@ export const devBalance = (pub: PublicClient, l: Pick<PrivateLaunch, "token" | "
  * keeping `keep` there: sent to the launch's receive address, which is then shielded.
  */
 export async function reclaimLaunchAddress(core: GloamCore, acct: LaunchAccount, k: number, keep = 0n, onStatus: Status = () => {}): Promise<bigint> {
+  deriveNotes(acct);
   const pub = core.config.publicClient as PublicClient;
   const op = devAccount(core, k);
   const [bal, gp] = await Promise.all([pub.getBalance({ address: op.address }), pub.getGasPrice()]);

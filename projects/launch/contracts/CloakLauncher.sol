@@ -14,9 +14,11 @@ import {CloakLaunchBox} from "./CloakLaunchBox.sol";
  * sender, so a creator's app keeps only launches sent by its own launch addresses.
  *
  * Listing launchpads (the only admin power): pads are added, never removed or changed, and a pad can't reach a box
- * made before it. Until the first launch the admin adds pads at once (the deployment's own setup); after that, a pad
- * is queued in public and can be added by anyone once DELAY has passed. The admin can cancel a queued pad, hand the
- * role on, or give it up. The admin holds no money and can't touch boxes, pads, launches or anyone's funds.
+ * made before it. Until the admin opens the launcher (open()), the admin adds pads at once and nobody can launch: the
+ * deployment's own setup, which nobody can race. Once open, a pad is queued in public and can be added by anyone once
+ * DELAY has passed. The admin can cancel a queued pad, hand the role on, or give it up, which also closes the list
+ * for good (a pad still queued then is never added). The admin holds no money and can't touch boxes, pads, launches or
+ * anyone's funds; which pads a creator's app uses is the app's own choice (it checks them by address).
  */
 contract CloakLauncher {
     struct Box {
@@ -29,8 +31,10 @@ contract CloakLauncher {
     address public immutable boxImplementation;
     address public admin;
     address public pendingAdmin;
-    /** True from the first launch on: pads then wait DELAY. */
+    /** Set once by the admin (open()): launches may start, and pads then wait DELAY. */
     bool public opened;
+    /** Set when the admin role is given up: no pad is ever added again, queued or not. */
+    bool public closed;
     address[] public pads;
     mapping(address => bool) public listed;
     /** When a queued pad can be added (0: not queued). */
@@ -43,9 +47,12 @@ contract CloakLauncher {
     event PadAdded(uint256 indexed padId, address indexed pad, string name);
     event AdminOffered(address indexed to);
     event AdminChanged(address indexed from, address indexed to);
+    event Opened();
 
     error NotAdmin();
     error NotReady();
+    error NotOpen();
+    error Closed();
     error AlreadyListed();
     error UnknownPad();
     error ZeroAddress();
@@ -80,9 +87,9 @@ contract CloakLauncher {
     {
         if (locked == 1) revert Reentrancy();
         locked = 1;
+        if (!opened) revert NotOpen();
         if (padId >= pads.length) revert UnknownPad();
         if (b.controller == address(0) || b.destination == address(0)) revert ZeroAddress();
-        if (!opened) opened = true;
         bytes32 bound = boundSalt(msg.sender, salt);
         box = _makeBox(b, bound);
         address pad = pads[padId];
@@ -111,7 +118,14 @@ contract CloakLauncher {
 
     // ── listing launchpads ─────────────────────────────────────────────────────────────────────────────────────────
 
-    /** Queue a pad (added at once before the first launch). */
+    /** Open the launcher for launches, once: from then on, new pads wait DELAY. */
+    function open() external onlyAdmin {
+        if (opened) revert NotOpen();
+        opened = true;
+        emit Opened();
+    }
+
+    /** Queue a pad (added at once while the launcher isn't open yet). */
     function queuePad(address pad) external onlyAdmin {
         if (pad == address(0) || pad.code.length == 0) revert ZeroAddress();
         if (listed[pad]) revert AlreadyListed();
@@ -123,6 +137,7 @@ contract CloakLauncher {
     /** Add a queued pad once its delay has passed. Anyone may call. */
     function addPad(address pad) external {
         uint256 t = readyAt[pad];
+        if (closed) revert Closed();
         if (t == 0 || block.timestamp < t) revert NotReady();
         delete readyAt[pad];
         _add(pad);
@@ -145,8 +160,9 @@ contract CloakLauncher {
         pendingAdmin = address(0);
     }
 
-    /** No more pads, ever. */
+    /** No more pads, ever: not even one queued before. */
     function renounceAdmin() external onlyAdmin {
+        closed = true;
         emit AdminChanged(admin, address(0));
         admin = address(0);
         pendingAdmin = address(0);

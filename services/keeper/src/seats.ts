@@ -12,6 +12,9 @@
  *    the keeper back (plain HYPE to the keeper's own address). A call to anything but the app's contracts (a token's
  *    transfer or approve) gets a small gas cap, so a contract of an attacker's own can't run long on our gas;
  *  - exits name at most a few tokens;
+ *  - a call into an app that pays its own way (trading: tipOf) is that app's paying call, and tips the keeper at
+ *    least what it costs to send (gas × price, measured just before sending), so nobody can spend the keeper's gas
+ *    on trades;
  *  - it passes a simulation (again just before it's sent), and stays under a gas cap; only `finish` (which carries
  *    proofs) may be sent in parts;
  *  - the seat hasn't used up its calls for the day, the caller its share of the hour (failed sends included, with a
@@ -66,6 +69,11 @@ export interface SeatApp {
   label: Address;
   /** Contracts its seats may call or approve; read fresh on each call when a function (an engine that can change). */
   targets: Address[] | (() => Promise<Address[]>);
+  /**
+   * For an app whose calls pay the keeper back (a trade tips it): the tip a call to its contracts pays and to whom,
+   * or null for a call that doesn't (refused). Such calls are sent only when the tip covers what they cost.
+   */
+  tipOf?: (target: Address, data: Hex) => { tipTo: Address; tip: bigint } | null;
 }
 
 export interface SeatRelayOptions {
@@ -141,10 +149,16 @@ export function createSeatRelay(o: SeatRelayOptions) {
    * Why an ownerCall from this app's seat isn't ours to send (`why`), or that it is; `outside` when it goes to
    * something other than the app's own contracts (a token's approve or transfer), which gets the small gas cap.
    */
-  async function refuseCall(app: SeatApp, target: Address, value: bigint, data: Hex): Promise<{ why: string | null; outside: boolean }> {
+  async function refuseCall(app: SeatApp, target: Address, value: bigint, data: Hex): Promise<{ why: string | null; outside: boolean; tip?: bigint }> {
     if (lc(target) === lc(me)) return { why: data === "0x" || data === "0x00" ? null : "only plain HYPE goes to the keeper", outside: true };
     const allowed = await targetsOf(app);
-    if (allowed.has(lc(target))) return { why: null, outside: false };
+    if (allowed.has(lc(target))) {
+      if (!app.tipOf) return { why: null, outside: false };
+      const t = app.tipOf(target, data);
+      if (!t) return { why: `not a ${app.name} call this keeper sends`, outside: false };
+      if (lc(t.tipTo) !== lc(me)) return { why: `a ${app.name} call tips this keeper (${me}) for its gas`, outside: false };
+      return { why: null, outside: false, tip: t.tip };
+    }
     const sel = data.slice(0, 10).toLowerCase();
     // exactly the 68 bytes of approve(address,uint256) or transfer(address,uint256): no padding to run long on
     if (value !== 0n || data.length !== 2 + 8 + 128) return { why: `a ${app.name} seat's calls go only to ${app.name}'s contracts`, outside: true };
@@ -175,7 +189,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
     return ok;
   }
 
-  async function check(body: { to: Address; data: Hex }): Promise<{ fn: Fn; account: Address; app: SeatApp; staged: boolean; cap: bigint }> {
+  async function check(body: { to: Address; data: Hex }): Promise<{ fn: Fn; account: Address; app: SeatApp; staged: boolean; cap: bigint; tip?: bigint }> {
     let d;
     try {
       d = decodeFunctionData({ abi: SEAT_ABI, data: body.data });
@@ -199,11 +213,13 @@ export function createSeatRelay(o: SeatRelayOptions) {
     }
     if (!(await paid(vault, k, account).catch(() => false))) throw fail(400, "this seat isn't funded (no deposit from the vault to it)");
     let cap = gasCap;
+    let tip: bigint | undefined;
     if (fn === "ownerCall") {
       const [, target, value, data] = d.args as unknown as [unknown, Address, bigint, Hex];
       const r = await refuseCall(app, target, value, data);
       if (r.why) throw fail(400, r.why);
       if (r.outside) cap = OUTSIDE_GAS_CAP;
+      tip = r.tip;
     }
     if (fn === "exit" || fn === "exitAfterTimeout") {
       const tokens = (fn === "exit" ? d.args[2] : d.args[1]) as Address[];
@@ -212,7 +228,14 @@ export function createSeatRelay(o: SeatRelayOptions) {
     const staged = !!cloakStagePlan(await pub.getChainId(), body.to, body.data);
     // only finish carries proofs: anything else that large is padding
     if (staged && fn !== "finish") throw fail(413, "too large for this call");
-    return { fn, account, app, staged, cap };
+    return { fn, account, app, staged, cap, tip };
+  }
+
+  /** A paying call whose tip doesn't cover `gas` at today's price is refused. */
+  async function coversGas(tip: bigint | undefined, gas: bigint): Promise<void> {
+    if (tip === undefined) return;
+    const cost = gas * (await pub.getGasPrice());
+    if (tip < cost) throw fail(402, `the tip (${tip} wei) doesn't cover this call's gas (${cost} wei)`);
   }
 
   /**
@@ -222,7 +245,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
   async function relay(body: { to: Address; data: Hex }, ctx: { sender?: string; dryRun?: boolean } = {}): Promise<Hex | null> {
     if (!body || typeof body.to !== "string" || typeof body.data !== "string" || !/^0x[0-9a-fA-F]*$/.test(body.data)) throw fail(400, "malformed request");
     if (!bids.has(lc(body.to))) throw fail(400, "not an escrow this keeper serves");
-    const { fn, account, app, staged, cap } = await check(body);
+    const { fn, account, app, staged, cap, tip } = await check(body);
     const dayKey = `${fn}:${lc(account)}`;
     const day = Math.floor(Date.now() / DAY_MS);
     const c = perSeat.get(dayKey);
@@ -237,6 +260,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
       throw fail(400, `this call would fail: ${(e as { shortMessage?: string }).shortMessage ?? (e as Error).message}`);
     }
     if (!staged && gas > (fn === "finish" ? gasCap * 4n : cap)) throw fail(400, "this call costs more gas than the keeper pays for");
+    await coversGas(tip, gas);
     if (ctx.dryRun) return null;
 
     roll();
@@ -280,6 +304,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
               throw fail(400, `this call would fail: ${(e as { shortMessage?: string }).shortMessage ?? (e as Error).message}`);
             }
             if (g > (fn === "finish" ? gasCap * 4n : cap)) throw fail(400, "this call costs more gas than the keeper pays for");
+            await coversGas(tip, g);
             h = await send(body.to, body.data, (g * 12n) / 10n);
           } else {
             // too large for one transaction (post-quantum proofs): the parts go to Gloam's proof stage first, then forward

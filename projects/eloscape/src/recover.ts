@@ -73,20 +73,20 @@ export async function recoverSeats(
   if (!spent.length) return [];
   const byNullifier = new Map(spent.map((n) => [h32(n.nullifier).toLowerCase(), n]));
 
-  // which of these notes left the vault, to which address, in which block
+  // which of these notes left the vault, to which address, in which block: every unshield is read and matched here,
+  // so the node isn't told which nullifiers are this account's
   const head = await pub.getBlockNumber();
   const chunk = p.logChunk ?? 5_000_000n;
   const hits: { nullifier: Hex; to: Address; block: bigint }[] = [];
-  const ids = [...byNullifier.keys()] as Hex[];
-  for (let i = 0; i < ids.length; i += 40) {
-    const some = ids.slice(i, i + 40);
-    for (let from = v.gloamVaultBlock; from <= head; from += chunk) {
-      const to = from + chunk - 1n > head ? head : from + chunk - 1n;
-      const logs = await pub.request({
-        method: "eth_getLogs",
-        params: [{ address: v.gloamVault, topics: [UNSHIELD_TOPIC, some], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
-      } as never) as { topics: Hex[]; blockNumber: Hex }[];
-      for (const l of logs) hits.push({ nullifier: l.topics[1], to: getAddress(`0x${l.topics[3].slice(26)}`), block: BigInt(l.blockNumber) });
+  for (let from = v.gloamVaultBlock; from <= head; from += chunk) {
+    const to = from + chunk - 1n > head ? head : from + chunk - 1n;
+    const logs = (await pub.request({
+      method: "eth_getLogs",
+      params: [{ address: v.gloamVault, topics: [UNSHIELD_TOPIC], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
+    } as never)) as { topics: Hex[]; blockNumber: Hex }[];
+    for (const l of logs) {
+      if (l.topics.length < 4 || !byNullifier.has(l.topics[1].toLowerCase())) continue;
+      hits.push({ nullifier: l.topics[1], to: getAddress(`0x${l.topics[3].slice(26)}`), block: BigInt(l.blockNumber) });
     }
   }
   if (!hits.length) return [];

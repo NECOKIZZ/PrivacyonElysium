@@ -74,10 +74,10 @@ A **seat** is a one-time account in Cloak's escrow (CloakGloamBids). Its address
 | Key field | For a trading seat |
 |---|---|
 | `nullifier`, `amount` | The HYPE note that opened it (its key note). |
-| `auction` | Our router's address: the label that marks it a trading seat. |
+| `auction` | The router it was opened for: the label that marks it a trading seat. It keeps trading through that router for its whole life. Our routers are a committed list (`DEPLOYMENTS.tradeRouters`, newest first); new seats use the newest. |
 | `ownerKey` | `core.exitKeyFor(nullifier)`: only the private account can sign for the seat. |
 | `fallbackTo` | The seat's **rescue address**: a key derived from the private account (`rescueAccount(core, fallbackIndex(nullifier))`), never shown. |
-| `exitAfter` | Opening day + one of 7, 30, 90, 180, 365, 730 days (default 365): the "private until" date. |
+| `exitAfter` | Opening day + one of 7, 30, 90, 180, 365, 730 days (default 365): the "private until" date. The day is taken from the chain's own clock (`openSeat`), as recovery rebuilds it: a device whose clock is off still opens a seat recovery finds. |
 
 Escrow rules used: `ownerCall` (any target but vaults and the escrow itself, signed by the owner key) for approvals
 and swaps; `finish` (owner-signed) returns HYPE to the vault as new notes; `exit` (owner-signed) sends everything to a
@@ -109,8 +109,15 @@ goes home through that receive address, which the relay shields (`collectAsset`)
 **Roll-over** (`rollOver`): before the timeout, a new seat (0.02 HYPE key note) receives the tokens
 (`ownerCall` transfer), and the old seat's leftovers go home. The trader just sees a later "private until".
 
-**Costs.** Gloam's exit fee on each note that leaves the vault. The keeper's gas, partly paid back by a tip of 0.0005
-HYPE per swap (configurable): from the HYPE on a HYPE pair, from the key note on a token pair.
+**Costs.** Gloam's exit fee on each note that leaves the vault. Each trade tips the keeper what it costs the keeper to
+send it: the call's gas, measured as the keeper measures it, × today's gas price × 1.5 (at least the setup's least
+tip). It comes from the HYPE on a HYPE pair and from the key note on a token pair. The keeper refuses a trade that
+doesn't tip at least its gas. The key note's 0.02 HYPE pays for dozens of trades; a seat that runs out is rolled over
+(the new seat brings a new key note).
+
+**Slippage.** Every trade's bound comes from a quote: the one the trader confirmed, or else the one taken when the trade
+started, before anything was sent. It is never taken from the price at the moment of sending. On a HYPE sale the tip
+comes out of the output, and the bound allows for it.
 
 ### A.6 What anyone can see
 
@@ -219,13 +226,14 @@ note that opened the seat:
 | Lost on the device | Found again by |
 |---|---|
 | The private balance | The SDK re-reads the vault's sealed memos (unlock with no saved records). |
-| Which seats are trading seats | `recoverPositions(acct, router)`: `recoverSeats` lists the account's spent HYPE notes, finds their unshields in the vault's logs (`Unshield(nullifier, asset, to)`), and rebuilds each candidate key (label = router, fallback = that note's rescue address, the opening day ± 1 × the 6 lifetimes) until one gives exactly that address. |
-| Which token a seat holds | Every ERC20 that ever reached the seat, from the chain's `Transfer(to = seat)` logs, read in chunks: bought there, or moved in by a roll-over (which has no swap of its own). A seat is never taken as "untraded" while it holds a token. Several routers can be scanned (`recoverPositions(acct, [router, oldRouter])`), so a redeployed router doesn't hide older holdings. |
+| Which seats are trading seats | `recoverPositions(acct, routers)` (all of ours by default): `recoverSeats` lists the account's spent HYPE notes, finds their unshields in the vault's logs (`Unshield(nullifier, asset, to)`, all read and matched on the device, so the node isn't told which nullifiers are the account's), and rebuilds each candidate key (label = router, fallback = that note's rescue address, the opening day ± 1 × the 6 lifetimes) until one gives exactly that address. |
+| Which token a seat holds | Every ERC20 that reached the seat **from one of our routers** (a buy or a sale), **from Gloam's vault** (a token pairing's unshield) **or from another of the account's seats** (a roll-over, which has no swap of its own), from the chain's `Transfer` logs, read in chunks. A Transfer anyone else makes up (a junk token "sent" to a seat) is never read, so it can't break or clutter recovery. A seat is never taken as "untraded" while it holds a token. |
+| A balance that can't be read now | Kept with `unreadable: true` (unknown, not empty), and each seat is read on its own: one bad seat or node error never hides the others. |
 | A token whose market can't be read now | Kept, with `known: false` (a node error, or its pairing closed in the vault for now): it can be moved or rescued, and traded again once its market reads. |
 | A sale cut off half way | `waiting`: the pairing or HYPE idle in the seat, or waiting at its receive address. `bringHome` finishes it (safe to repeat). |
 | A seat opened but never traded | Found the same way; its HYPE (and any pairing) is brought home. |
 | A seat past its timeout | `expired`; `rescueAfterTimeout` pushes it to the rescue address. What's there is counted (`rescued` tokens, `rescuedHype`, `rescuedPay`), and `sellFromRescue` sells the token if there is one, then sweeps the pairing and HYPE home. |
-| A token sweep whose sealed memo never went out (device lost mid-sweep) | A sweep's note is derived from the seed, the receive address, the asset and the number of earlier sweeps from that address; its amount is in the receive contract's own log. `recoverCollected` rebuilds it, and `recoverPositions` runs it for each seat's receive address (`recoverFeeSweeps` does the same for launches). |
+| A note whose sealed memo never went out (device lost mid-sweep, mid-return, mid-claim) | Every note the app makes is **derived** (eloscape `notes.ts`): nonce = keccak(seed, vault, asset, amount, j), with j the first not already in the vault. The vault logs every shield with its asset and amount. So `recoverNotes` reads those logs (all of them, no filter naming the account), recomputes this seed's notes for each asset and amount, and tracks the ones in the vault. This covers HYPE and tokens, seat returns, receive-address sweeps and launch fees, in every app; `recoverPositions` runs it first. It doesn't cover the change of a private payment, whose amount the vault doesn't log; that still needs its memo. |
 | The rescue key | `seatRescue(core, seat)`, from the note alone. |
 
 **Proved on forks:**
@@ -235,10 +243,13 @@ note that opened the seat:
 - `npm run test:trade` (sections 4 and 8). A new device finds a half-sold holding from the chain alone and rolls it
   over. A holding left past its timeout ends at the rescue address, and a new device derives the same rescue key and
   sells from there back into the private balance.
-- `npm run test:trade:recovery` (18 checks): the trading review's findings, each reproduced before its fix. A rolled-over
-  holding is found again as its token and survives bringHome; HYPE at a rescue address is found and swept home; a buy
-  refuses a price 10% worse than the confirmed quote before any money moves; a USDC sweep whose memo was lost is
-  rebuilt by a new device; the router refuses a tip with nowhere to go and a native pool paid as a token.
+- `npm run test:trade:recovery` (25 checks): both reviews' findings, each reproduced before its fix. A rolled-over
+  holding is found again as its token and survives bringHome; HYPE at a rescue address is found and swept home, and
+  when that sweep's memo is lost a new device rebuilds it; a buy refuses a price 10% worse than the confirmed quote
+  before any money moves; a USDC sweep whose memo was lost is rebuilt by a new device; the router refuses a tip with
+  nowhere to go and a native pool paid as a token. Also: a made-up Transfer of a junk token to a seat doesn't affect
+  recovery; the keeper refuses a trade with no tip, or with too small a tip; and after a new router is deployed, a
+  holding on the old one is found, sold through the keeper that now serves both, and new holdings open on the new one.
 
 ### C.2 In plain words
 
@@ -259,10 +270,13 @@ never collide:
 1. **Cloak's relay code**, byte for byte (MIT, `services/keeper/cloak/`), for vault cash-outs and private transfers,
    memos and receive-address shields: exactly what Cloak's keeper serves, on our gas.
 2. **Our seat rules** (`services/keeper/src/seats.ts`) for seat calls (`ownerCall`, `finish`, `exit`, `exitAfterTimeout`):
-   - the seat's label must be one of our apps (Trade = the router; also Eloscape and Pantheon);
+   - the seat's label must be one of our apps (Trade = **every** router in `DEPLOYMENTS.tradeRouters`, plus any given
+     in `TRADE_ROUTERS` until the list is updated; also Eloscape and Pantheon);
    - the seat must be funded;
    - an `ownerCall` may only go to that app's contracts, approve one of them, move a token out (`transfer`), or pay
      the keeper plain HYPE;
+   - a call into a router must be a trade (`swap`) that tips the keeper's own address at least the call's gas × today's
+     price, checked on the estimate and again just before sending. Nobody can make the keeper pay for trades;
    - every call is simulated first (a bad signature or a failing call costs nothing);
    - calls without a proof have a gas cap (3M);
    - each seat has daily call counts, there's an hourly budget, and each caller gets a share of it.
@@ -277,4 +291,8 @@ Each app's rule is checked per call, so a failure in one app's rule refuses only
   reminders, recovery on unlock.
 - Switch the apps to our keeper (`KEEPER_URL`), keeping Cloak's keeper URL for reads only.
 - Re-run the Eloscape, Pantheon and HyperFlow fork tests through our keeper.
-- Independent review, then deploy the router and the keeper.
+- Deploy the router and the keeper, and record the router in `DEPLOYMENTS.tradeRouters`. A later router goes to the
+  front of that list and the old one stays, so its seats keep trading.
+- The node operator (RPC) and our keeper operator can still link one user's seats when the app reads them all in one
+  session (it reads their balances). Spacing reads out or using a private RPC would help; nothing on chain links them.
+  A roll-over does link the old seat and the new one on chain (a token moves from one to the other).

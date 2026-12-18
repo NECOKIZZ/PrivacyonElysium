@@ -73,7 +73,7 @@ try {
   const addrs = await montraAddresses(pub);
   const launcher = await deployLauncher(deployer as never, pub);
   const router = await deployRouter(deployer as never, pub);
-  const keeper = createKeeper({ publicClient: pub, relayWallet: relayer as never, seatWallet: seater as never, apps: defaultApps(pub, router), hourlySpendWei: parseEther("50") });
+  const keeper = createKeeper({ publicClient: pub, relayWallet: relayer as never, seatWallet: seater as never, apps: defaultApps(pub, [router]), hourlySpendWei: parseEther("50") });
   const submit = (call: { kind: string; to: Address; data: Hex }) => keeper.submit(call, "alice");
   const setup: TradeSetup = { router, keeper: { address: seater.account.address, tip: parseEther("0.0005") } };
   note(`launcher ${launcher}, router ${router}, keeper in process`);
@@ -134,9 +134,9 @@ try {
   // a sale cut off half way: the seat sells its KNTQ-pair token, then the device is lost before the KNTQ goes home
   const s2 = p2.position.seat;
   await seatCall(core, s2, { target: m2.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [router, p2.got] }) });
-  const o = orderFor(m2, "sell", p2.got, { deadline: (await pub.getBlock()).timestamp + 600n });
+  const o = orderFor(m2, "sell", p2.got, { deadline: (await pub.getBlock()).timestamp + 600n, tip: parseEther("0.002"), tipTo: seater.account.address });
   const exp = await simulateOrder(pub, router, o, s2.account);
-  await seatCall(core, s2, { target: router, data: swapCall({ ...o, minOut: (exp * 97n) / 100n }).data });
+  await seatCall(core, s2, { target: router, ...swapCall({ ...o, minOut: (exp * 97n) / 100n }) });
   const stranded = await bal(KNTQ, s2.account);
   check(stranded > 0n, `cut off half way: the ${m2.symbol} sold, ${formatEther(stranded)} KNTQ still in its seat`);
 

@@ -50,10 +50,20 @@ Every launchpad gets an adapter (`ICloakPad`) that keeps the same rules:
 | Kalos | factory `0x1331…Bad62E`, this chain only | HYPE, USDC | HYPE pairing only | the pairing | hook `claim` for the box's slot |
 
 **Listing (the only admin power).** Pads are added and never removed or changed. A pad can't reach a box made before
-it (each box keeps the pad it was made with). Until the first launch, the admin adds pads at once: Montra and Ascend
-at deployment. After that, the admin can only *queue* a pad, which anyone can add once **48 hours** have passed, in
-public. The admin can also cancel a queued pad, hand the role on (offer and accept), or give it up for good. The admin
-holds no money and can't touch boxes, pads, launches or anyone's funds. It should be a multisig.
+it (each box keeps the pad it was made with). The launcher starts **closed**: nobody can launch, and the admin adds
+pads at once (Montra and Ascend at deployment). `deployLauncher` lists them, checks the list, and only then calls
+`open()`. So nobody can push a launch in between and force the setup's second pad into the queue. Once open, the
+admin can only *queue* a pad, which anyone can add once **48 hours** have passed, in public. The admin can also
+cancel a queued pad, hand the role on (offer and accept), or give it up for good. Giving it up also **closes the
+list**: a pad still queued then is never added. The admin holds no money and can't touch boxes, pads, launches or
+anyone's funds. It should be a multisig.
+
+**Our app only uses our own pads.** Listing a pad on the launcher doesn't make the app use it. The app keeps a
+committed list of our deployments (`DEPLOYMENTS` in `projects/eloscape/src/deployments.ts`): each launcher's address,
+and the pad address we deployed for each launchpad. `padIdOf` looks for the pad **at that address**, never by the name
+a pad reports. A pad someone else got listed, even one that calls itself "Kalos" (a compromised admin, say), is never
+used, and neither is a launchpad our list doesn't name yet. So even a compromised admin can't route a creator's launch
+or fees through a pad of its own.
 
 **Kalos goes live this way.** The launcher deploys with Montra and Ascend. Kalos's adapter is queued after go-live,
 and is added 48 hours later. Adding Boxer, Ellis Pump or the next launchpad is the same: one adapter contract (about
@@ -86,11 +96,15 @@ holds money or has sent anything (a failed launch's money is never mixed with a 
 1. **Choose.** A launchpad module builds the `PadLaunch`: `montraLaunch(pub, input)`, `ascendLaunch(input)`,
    `kalosLaunch(pub, input)`. Each checks the launchpad's own rules (Montra's live opening, Kalos's market-cap bounds
    and pause, no first buy on a token pairing).
-2. **Cost.** `launchCost` = the HYPE sent + gas for the launch and 4 claims at twice today's gas price, plus Gloam's
-   exit fee on the note.
+0. **Retry check.** If the k-th launch already landed (its `Launched` event, sent by k's launch address), it is
+   returned as it is, and nothing is paid again. If the launch address has a send still pending, it waits.
+2. **Cost.** `launchCost` = the HYPE sent, plus gas for the launch and 2 claims at the most gas a claim may be given
+   (3M), at twice today's gas price, plus Gloam's exit fee on the note. Later claims top this up only when it runs low.
 3. **Cash out.** One private HYPE note leaves the vault to the launch address (sent by the relay). Skipped when an
    earlier try already funded it.
-4. **Launch.** The launch address calls `launcher.launch(padId, params, {controller, destination}, salt)`. The launcher
+4. **Launch.** The launch address calls `launcher.launch(padId, params, {controller, destination}, salt)`. The salt
+   comes from the seed and k (`launchSalt`), so a retry can only ever make that same box, which fails if the first
+   try landed: a launch is never made, or paid for, twice. The launcher
    binds the salt to the sender (`keccak(sender, salt)`), makes the box at a CREATE2 address from the controller and
    that bound salt (`predictBox` gives it in advance, so the params can name it), and calls the pad, which launches.
 5. **Event.** `Launched(token, controller, sender, padId, poolId, box)`, with token, controller and sender indexed.
@@ -112,10 +126,13 @@ Measured on a fork: about 1.2M gas on Montra, 5.5M on Ascend, 2.0M on Kalos.
   itself and pays the gas. The token at the destination is shielded with `collectAsset`, within the vault's deposit
   limits; what doesn't fit waits for the next sweep.
 - **What's claimable** (`feeView`) is read by running `claim()` as a call, so it is right for every launchpad.
-- **Gas.** A pull that fails for want of gas makes the claim fail (the box and pads check what's left after a failed
-  call), so a claim sent with too little gas can't quietly skip the fees. Some launchpads still swallow such a failure
+- **Gas.** A pull that fails for want of gas makes the claim fail, so a claim sent with too little gas can't quietly
+  skip the fees. The box checks what's left after a failed pull, and also passes on the pads' own `OutOfGas()` (a
+  pad reports it when the launchpad's call inside it ran out). Some launchpads still swallow such a failure
   deep inside their own code (Ascend does), so `claimGasOf` raises the gas until a claim brings what a claim with
   plenty of gas brings.
+- **Where the fees go** is read from the box at each claim (`destination()`), so a repoint made from another device is
+  followed.
 - **Repoint.** `repointBox` points future fees at another receive address of the launch, or outside if the creator
   wants. It is signed by the controller.
 - Anyone may call `claim()`; it can only ever pay the destination.
@@ -165,10 +182,12 @@ The pieces:
 
 ### B.2 Adding a launchpad
 
-New launchpads get a new adapter. Before the launcher's first launch, the team adds adapters straight away (Montra and
-Ascend). After that, a new adapter has to be announced publicly and wait 48 hours before it can be switched on, so
-everyone can look at it first. Adapters are never removed or swapped, and a new adapter can't touch any fee box made
-before it. That's how Kalos will be added after go-live, and how Boxer or Ellis Pump would be.
+New launchpads get a new adapter. Before the launcher opens, the team adds adapters straight away (Montra and Ascend).
+After that, a new adapter has to be announced publicly and wait 48 hours before it can be switched on, so everyone
+can look at it first. Adapters are never removed or swapped, and a new adapter can't touch any fee box made before
+it. Our app also has to be updated with the new adapter's address before it uses it: an adapter someone else gets
+listed is ignored, whatever it's called. That's how Kalos will be added after go-live, and how Boxer or Ellis Pump
+would be.
 
 ### B.3 Example: Alice launches on Montra, paired with HYPE
 
@@ -195,6 +214,10 @@ before it. That's how Kalos will be added after go-live, and how Boxer or Ellis 
 
 - **The launch fails half way.** The HYPE is sitting at the launch address. Tapping "Launch" again uses that same
   address and money; nothing is paid twice. Or "Bring it back" returns it to the private balance.
+- **The app errors, but the launch actually landed.** Tapping "Launch" again finds the launch that landed and shows
+  it. It doesn't launch a second token or pay again.
+- **The phone dies right after fees come home** (before the app could post the note's sealed memo). Nothing is lost:
+  the new phone rebuilds that note from the chain (C.1).
 - **Someone copies Alice's launch transaction** and sends it first. Their copy gets a different box, so it fails, and
   Alice's own launch goes through.
 - **Someone fakes a launch "for" Alice** (using her box signer's public address). Her app only believes launches sent
@@ -220,19 +243,22 @@ chain:
 | Lost on the device | Found again by |
 |---|---|
 | The private balance | The SDK re-reads the vault's sealed memos (`GloamPrivate.unlock` with no saved records). |
-| Which launches exist | `recoverLaunches(pub, core, launchers)`: for k = 0, 1, 2, …, the `Launched` events with k's controller **and** sent by k's launch address, on every launcher in the list; stop after 5 indexes in a row with no launch and no money at the launch address. |
+| Which launches exist | `recoverLaunches(pub, core, launchers)`: for k = 0, 1, 2, …, the `Launched` events with k's controller **and** sent by k's launch address, on every launcher in the list; stop after 5 indexes in a row whose launch address was never used (no launch, no send, no money). |
 | Each launch's box, token, pool, launchpad, fee asset | The `Launched` event, and the box's own fields (`pad`, `feeAsset`, `wrapped`, `destination`). |
 | Where fees go | The box's `destination()`; `destinationIndex` tries the launch's own receive address and up to 8 repoints. |
 | The launch address and its key | `devAccount(core, k)`. |
 | The first buy's tokens | `devBalance` at the launch address. |
 | Unclaimed fees | `claimFees`, from any device. |
 | Leftover gas or a failed launch's money | `reclaimLaunchAddress(k)`. |
+| A fee note whose sealed memo never went out (the device was lost mid-claim) | `recoverNotes` (eloscape). Every note the app makes is **derived** from the seed and its asset and amount (`notes.ts`), and the vault logs every shield with its asset and amount. So the new device recomputes the note and checks that it's in the vault. This covers HYPE and token fees alike, and every other app's notes. |
 
 **Proved on a fork** (`npm run test:launch:client`). Alice launches on Montra (HYPE), Ascend (WHYPE, then USDC) and,
 after Kalos is queued and added 48 hours later, on Kalos. Traders trade each, and she claims fees into her private
 balance. A stranger fakes a launch under her first box's signer. Then she loses her device. A fresh unlock finds all
 four launches (and not the fake), with the right launchpads, boxes and fee assets, and the next free index. She claims
-Kalos's fees, repoints the Montra box and claims again, and brings a launch address's leftover gas home.
+Kalos's fees, repoints the Montra box and claims again, and brings a launch address's leftover gas home. Also proved:
+a retry of a landed launch pays nothing; a second pad named "Kalos" listed before ours is never used; and a HYPE fee
+claim whose memo was dropped is rebuilt by a new device from the chain alone.
 
 ### C.2 In plain words
 
@@ -249,7 +275,10 @@ data is fine.
 
 ## Part D: still to do
 
-- An independent review of the new launcher, box and adapters; then deploy with Montra and Ascend (admin: a multisig),
-  and queue Kalos after go-live.
+- Deploy with Montra and Ascend (admin: a multisig), record the launcher and pads in `DEPLOYMENTS`, and queue Kalos
+  after go-live (then add its pad address to `DEPLOYMENTS`).
+- On Ascend, a claim sent with the gas a wallet estimates can succeed and bring nothing, because Ascend swallows the
+  out-of-gas failure inside its own code. No fees are lost. Our app sizes the gas by simulation (`claimGasOf`); other
+  callers should do the same.
 - The web launch screen on the new client: pick a launchpad, then its pairings and options.
 - Retire the old Montra-only launcher code in `projects/montra` once the new one is live.

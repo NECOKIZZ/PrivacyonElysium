@@ -17,6 +17,7 @@ import { encodeFunctionData, parseAbi, type Address, type Hex, type PublicClient
 import { privateKeyToAccount } from "viem/accounts";
 import { CLOAK_GLOAM_BIDS_ABI, gloamFinishBid, type GloamBidKey, type GloamBidRecord, type GloamCore } from "@cloakely/sdk";
 import { HYPE, LEGACY_PRIVACY, PRIVACY, ELOSCAPE } from "./config.js";
+import { exitAfterFor } from "./recover.js";
 
 const VAULT_ABI = parseAbi([
   "function unshield(bytes proof, bytes32 root, bytes32 nullifier, address asset, address to, uint256 amount)",
@@ -54,13 +55,17 @@ export function seatVault(seat: Pick<Seat, "bids">): Address {
 /**
  * Move exactly `amount` of private HYPE into a new seat. One relayed transaction: the vault's unshield to the seat's
  * address. Nothing on chain links the seat to the player.
+ *
+ * Its timeout is `days` (one of SEAT_DAYS) from the start of today by the chain's own clock, as recovery rebuilds
+ * it: a device whose clock is off would otherwise open a seat recovery can't find.
  */
 export async function openSeat(
   core: GloamCore,
-  p: { amount: bigint; fallbackTo: Address | ((nullifier: Hex) => Promise<Address>); exitAfter: bigint; game?: Address; exclude?: Set<bigint> },
+  p: { amount: bigint; fallbackTo: Address | ((nullifier: Hex) => Promise<Address>); days: number; game?: Address; exclude?: Set<bigint> },
   onStatus: Status = () => {},
 ): Promise<Seat> {
   const pub = core.config.publicClient as PublicClient;
+  const exitAfter = exitAfterFor(p.days, Number((await pub.getBlock()).timestamp));
   onStatus("Choosing a private note");
   const note = await core.exactNote(HYPE, p.amount, onStatus, p.exclude);
   p.exclude?.add(note.commitment); // a later seat in the same batch never picks this note again
@@ -68,7 +73,7 @@ export async function openSeat(
   const ownerKey = privateKeyToAccount(core.exitKeyFor(nullifier)).address;
   // a fallback derived from the note (fallbackIndex) lets a new device rebuild this seat from the chain (recover.ts)
   const fallbackTo = typeof p.fallbackTo === "function" ? await p.fallbackTo(nullifier) : p.fallbackTo;
-  const key: GloamBidKey = { nullifier, amount: p.amount, auction: p.game ?? ELOSCAPE.game, ownerKey, fallbackTo, exitAfter: p.exitAfter };
+  const key: GloamBidKey = { nullifier, amount: p.amount, auction: p.game ?? ELOSCAPE.game, ownerKey, fallbackTo, exitAfter };
   const account = (await pub.readContract({ address: PRIVACY.bids, abi: BIDS, functionName: "accountFor", args: [key] })) as Address;
   const s = await core.spendProof(note, account, onStatus);
   onStatus("Moving it to a fresh seat");

@@ -76,7 +76,7 @@ try {
   console.log("\n0 · CloakTradeRouter, our keeper in process, a Montra token and two new Ascend tokens");
   const router = await deployRouter(C as never, pub);
   note(`router ${router}`);
-  const keeper = createKeeper({ publicClient: pub, relayWallet: relayer as never, seatWallet: seater as never, apps: defaultApps(pub, router), hourlySpendWei: parseEther("50") });
+  const keeper = createKeeper({ publicClient: pub, relayWallet: relayer as never, seatWallet: seater as never, apps: defaultApps(pub, [router]), hourlySpendWei: parseEther("50") });
   const sentBy = new Map<Hex, string>();
   const submit = async (call: { kind: string; to: Address; data: Hex }) => {
     const h = await keeper.submit(call, "alice");
@@ -219,7 +219,7 @@ try {
   const appr = await signSeatCall(core, b4.position.seat, { target: M.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [bob.account.address, 1n] }) });
   const r2 = await fails(keeper.relay({ to: b4.position.seat.bids, data: appr.tx }));
   check(!!r2 && /approval only/.test(r2), `an approval for anyone but the router: "${r2}"`);
-  const okCall = await signSeatCall(core, b4.position.seat, { target: router, data: swapCall(orderFor(M, "sell", 1n)).data });
+  const okCall = await signSeatCall(core, b4.position.seat, { target: router, data: swapCall(orderFor(M, "sell", 1n, { tip: parseEther("0.01"), tipTo: seater.account.address })).data });
   const forged = (okCall.tx.slice(0, -130) + "11".repeat(65)) as Hex;
   const r3 = await fails(keeper.relay({ to: b4.position.seat.bids, data: forged }));
   check(!!r3 && /would fail/.test(r3), `a call with a bad signature fails the simulation, unsent: "${r3?.slice(0, 60)}"`);
@@ -235,7 +235,7 @@ try {
   const padded = await signSeatCall(core, b4.position.seat, { target: M.token, data: (encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [bob.account.address, 1n] }) + "00".repeat(64)) as Hex });
   const r6 = await fails(keeper.relay({ to: b4.position.seat.bids, data: padded.tx }));
   check(!!r6 && /go only to/.test(r6), `a transfer padded with extra data: "${r6}"`);
-  const huge = await signSeatCall(core, b4.position.seat, { target: router, data: (swapCall(orderFor(M, "sell", 1n)).data + "00".repeat(120_000)) as Hex });
+  const huge = await signSeatCall(core, b4.position.seat, { target: router, data: (swapCall(orderFor(M, "sell", 1n, { tip: parseEther("0.01"), tipTo: seater.account.address })).data + "00".repeat(120_000)) as Hex });
   const r7 = await fails(keeper.relay({ to: b4.position.seat.bids, data: huge.tx }));
   check(!!r7 && /too large/.test(r7), `an ownerCall padded past one transaction (only finish may be sent in parts): "${r7}"`);
   const st = keeper.stats().seats as { spentWei: bigint };

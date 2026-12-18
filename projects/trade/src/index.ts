@@ -20,7 +20,12 @@
  * receive address are brought home), and a seat left past its timeout is still sold from its rescue address
  * (sellFromRescue). The trader never sees a key.
  *
- * Checked on a fork of Elysium mainnet: test/trade.fork.ts and test/lost-device.fork.ts.
+ * Every seat keeps trading through the router it was opened for (its label): our routers are a committed list
+ * (DEPLOYMENTS), newest first, and the keeper serves them all, so a new router never strands an old holding. The
+ * keeper is tipped what each trade costs it to send (it refuses less). Every note made on the way home is derived
+ * (eloscape's notes.ts), so recoverNotes rebuilds whatever a lost device never announced.
+ *
+ * Checked on a fork of Elysium mainnet: test/trade.fork.ts, test/trade-recovery.fork.ts and test/lost-device.fork.ts.
  */
 import {
   createWalletClient, custom, encodeAbiParameters, encodeFunctionData, keccak256, maxUint256, parseAbi, parseEther, toHex, zeroAddress,
@@ -29,15 +34,16 @@ import {
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { GloamCore } from "@cloakely/sdk";
 import {
-  HYPE, PRIVACY, UNISWAP, arrivedOf, collectAsset, recoverCollected, exitAfterFor, exitFeeBps, fallbackIndex, grossFor, openSeat, recoverSeats, returnSeat, seatCall,
-  vaultTakes, type FoundSeat, type ReceiveRoute, type Seat, type SeatDays, type Status,
+  DEPLOYMENTS, HYPE, LEGACY_PRIVACY, PRIVACY, UNISWAP, arrivedOf, collectAsset, deriveNotes, exitFeeBps, fallbackIndex, grossFor, openSeat, recoverNotes, recoverSeats,
+  returnSeat, seatCall, signSeatCall, vaultTakes, type FoundSeat, type NoteAccount, type ReceiveRoute, type Seat, type SeatDays, type Status,
 } from "@privacy-for-elysium/eloscape";
 import { PAD_ABI, montraPool, montraRouter } from "./pads.js";
 import build from "./router.json";
 
 export const ROUTER_ABI = build.CloakTradeRouter.abi as Abi;
-/** Our CloakTradeRouter on Elysium mainnet; empty until it is deployed. */
-export const TRADE_ROUTER = (import.meta as { env?: Record<string, string> }).env?.VITE_TRADE_ROUTER as Address | undefined;
+/** Every CloakTradeRouter of ours, newest first (DEPLOYMENTS); new seats use the first. */
+export const TRADE_ROUTERS: Address[] = DEPLOYMENTS.tradeRouters;
+export const TRADE_ROUTER: Address | undefined = TRADE_ROUTERS[0];
 
 export const ASCEND = {
   launchpad: "0xe0def4221b9840a610d4e7d55812a79a6431a8ec" as Address,
@@ -72,12 +78,12 @@ const VAULT_UNSHIELD = parseAbi(["function unshield(bytes proof, bytes32 root, b
 const BIDS_TIMEOUT = parseAbi(["function exitAfterTimeout((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address[] tokens)"]);
 
 /** What trading needs from the private account (the SDK's GloamPrivate): its vault cores and receive addresses. */
-export interface TradeAccount {
+export interface TradeAccount extends NoteAccount {
   cores: GloamCore[];
   receiveAddress(n: number): Promise<Address>;
   collectReceived(n: number, onStatus?: Status): Promise<unknown[]>;
 }
-const coreOf = (a: TradeAccount) => a.cores.find((c) => c.config.pool.toLowerCase() === PRIVACY.gloamVault.toLowerCase()) ?? a.cores[0];
+const coreOf = (a: TradeAccount) => deriveNotes(a).cores.find((c) => c.config.pool.toLowerCase() === PRIVACY.gloamVault.toLowerCase()) ?? a.cores[0];
 
 // ── markets ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -238,7 +244,8 @@ export async function quoteHops(pub: PublicClient, hops: Hop[], amountIn: bigint
 
 /** Tokens for `amountIn` of the pairing (buy), or the pairing for `amountIn` tokens (sell), before any seat exists. */
 export async function quote(pub: PublicClient, router: Address, m: Market, side: "buy" | "sell", amountIn: bigint): Promise<bigint> {
-  if (side === "buy" && isHype(m.pay)) return simulateOrder(pub, router, orderFor(m, "buy", amountIn));
+  // the deadline from the chain's own clock (a device clock can be off)
+  if (side === "buy" && isHype(m.pay)) return simulateOrder(pub, router, orderFor(m, "buy", amountIn, { deadline: await deadlineOf(pub) }));
   return quoteHops(pub, side === "buy" ? m.buy : m.sell, amountIn);
 }
 
@@ -258,15 +265,17 @@ export interface Quoted {
 }
 
 /**
- * The least an order may bring. Measured from the quote the trader confirmed (scaled to the amount really traded,
- * which errs in the trader's favour on a curve), not only from the price at the moment of sending: someone who moves
- * the pool between the quote and the trade can't move the bound with it. Refuses before sending when the price has
- * already moved past the slippage.
+ * The least an order may bring. Measured from the quote the trader confirmed (or, without one, the quote taken when
+ * the trade started, before anything was sent), scaled to the amount really traded (which errs in the trader's favour
+ * on a curve), not from the price at the moment of sending: someone who moves the pool between the quote and the
+ * trade can't move the bound with it. Refuses before sending when the price has already moved past the slippage.
+ * `tipOut`: what the order pays the keeper out of its output (a HYPE sale): quotes are before it, `expect` after.
  */
-export function minOutFor(expect: bigint, amountIn: bigint, slippageBps: number, quoted?: Quoted): bigint {
+export function minOutFor(expect: bigint, amountIn: bigint, slippageBps: number, quoted?: Quoted, tipOut = 0n): bigint {
   const floor = less(expect, slippageBps);
   if (!quoted || quoted.amountIn <= 0n || quoted.out <= 0n) return floor;
-  const want = less((quoted.out * amountIn) / quoted.amountIn, slippageBps);
+  const scaled = less((quoted.out * amountIn) / quoted.amountIn, slippageBps);
+  const want = scaled > tipOut ? scaled - tipOut : 0n;
   if (expect < want) throw new Error("The price moved more than your slippage since your quote. Check the new price and try again.");
   return want > floor ? want : floor;
 }
@@ -310,17 +319,54 @@ function homeRoute(acct: TradeAccount, seat: Seat, pay: Address): () => Promise<
 }
 
 export interface TradeSetup {
-  /** Our CloakTradeRouter. */
+  /** Our CloakTradeRouter that new seats use (the newest). */
   router: Address;
-  /** The keeper's seat wallet, when tips are paid; tip size per call. Leave out to tip nothing. */
-  keeper?: { address: Address; tip: bigint };
+  /** Every router of ours, newest first (TRADE_ROUTERS by default; `router` is always included). */
+  routers?: Address[];
+  /**
+   * The keeper's seat wallet, which sends the trades and is tipped what each costs it (it refuses less); `tip` is the
+   * least tip. Leave out only for a keeper that tips aren't paid to.
+   */
+  keeper?: { address: Address; tip?: bigint };
+}
+
+/** Every router of ours this setup knows, newest first. */
+export const routersOf = (s: TradeSetup): Address[] => [...new Set([s.router, ...(s.routers ?? TRADE_ROUTERS)].map(lc))] as Address[];
+
+/** The router a seat trades through: the one it was opened for (its label), when it is one of ours. */
+export function seatRouter(s: TradeSetup, seat: Pick<Seat, "key">): Address {
+  const r = routersOf(s).find((x) => x === lc(seat.key.auction));
+  if (!r) throw new Error("This holding was opened for a router this app doesn't know; update the app.");
+  return seat.key.auction;
+}
+
+/** The keeper's tip over what sending a trade costs it (gas × price), for the price moving before it's sent. */
+const TIP_MARGIN_BPS = 15_000n;
+
+/**
+ * The keeper's tip for this trade from this seat: what it costs the keeper to send, with a margin, and at least the
+ * setup's least tip. Measured on the real call (signed with a trial tip), as the keeper measures it.
+ */
+async function tipFor(core: GloamCore, s: TradeSetup, seat: Seat, router: Address, o: Order): Promise<bigint> {
+  if (!s.keeper) return 0n;
+  const pub = core.config.publicClient as PublicClient;
+  const least = s.keeper.tip ?? 0n;
+  const gp = await pub.getGasPrice();
+  const t = least > 0n ? least : gp * 1_000_000n;
+  // a HYPE buy pays the tip from the HYPE it holds: the trial spends that much less
+  const trial = { ...o, amountIn: o.nativeIn && o.amountIn + o.tip > t ? o.amountIn + o.tip - t : o.amountIn, tip: t, tipTo: s.keeper.address };
+  const c = swapCall(trial);
+  const signed = await signSeatCall(core, seat, { target: router, value: c.value, data: c.data });
+  const gas = await pub.estimateGas({ account: s.keeper.address, to: seat.bids, data: signed.tx });
+  const tip = (gas * gp * TIP_MARGIN_BPS) / 10_000n;
+  return tip > least ? tip : least;
 }
 
 async function openTradeSeat(core: GloamCore, s: TradeSetup, amount: bigint, days: SeatDays, exclude: Set<bigint>, onStatus: Status): Promise<Seat> {
   return openSeat(core, {
     amount,
     fallbackTo: (nullifier) => rescueAddress(core, fallbackIndex(nullifier)),
-    exitAfter: exitAfterFor(days),
+    days,
     game: s.router,
     exclude,
   }, onStatus);
@@ -353,9 +399,13 @@ export async function buyPrivately(
   const exclude = new Set<bigint>();
   const slip = slipOf(p.slippageBps);
   if (p.amount <= 0n) throw new Error("Nothing to buy with.");
-  // the price is checked against the confirmed quote before any money moves, and again just before the swap
-  if (p.quoted) minOutFor(await quote(pub, s.router, m, "buy", p.amount), p.amount, slip, p.quoted);
-  const tip = s.keeper?.tip ?? 0n;
+  // the price now, before anything is sent: the bound when the trader confirmed no quote; checked against the
+  // confirmed quote before any money moves, and again just before the swap
+  const now = await quote(pub, s.router, m, "buy", p.amount);
+  if (p.quoted) minOutFor(now, p.amount, slip, p.quoted);
+  const quoted = p.quoted ?? { amountIn: p.amount, out: now };
+  // a first guess for a HYPE buy's amount: the real tip is measured once the seat exists
+  let tip = s.keeper?.tip ?? 0n;
   const txs: Hex[] = [];
   let seat: Seat;
   let amountIn: bigint;
@@ -382,9 +432,15 @@ export async function buyPrivately(
   await waitFor("the seat's HYPE", async () => (await pub.getBalance({ address: seat.account })) >= seat.arrived);
   onStatus(`Buying ${m.symbol}`);
   // a token-pair buy tips from the key note's HYPE (msg.value), a HYPE buy from the HYPE it spends
-  const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline: await deadlineOf(pub) });
+  const deadline = await deadlineOf(pub);
+  tip = await tipFor(core, s, seat, s.router, orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline }));
+  if (isHype(m.pay)) {
+    if (seat.arrived <= tip) throw new Error("Too little to cover the keeper's tip.");
+    amountIn = seat.arrived - tip;
+  }
+  const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline });
   const expect = await simulateOrder(pub, s.router, o, seat.account);
-  const call = swapCall({ ...o, minOut: minOutFor(expect, amountIn, slip, p.quoted) });
+  const call = swapCall({ ...o, minOut: minOutFor(expect, amountIn, slip, quoted) });
   txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
   const got = await tokenBalance(pub, m.token, seat.account);
   return { position: { seat, market: m }, got, txs };
@@ -418,18 +474,24 @@ export async function sellPrivately(
   const held = await tokenBalance(pub, m.token, seat.account);
   const sold = (held * BigInt(share)) / 10_000n;
   if (sold === 0n) throw new Error("Nothing to sell.");
+  const router = seatRouter(s, seat);
+  // the price now, before anything is sent (the approval below names the token): the bound without a confirmed quote
+  const now = await quoteHops(pub, m.sell, sold);
+  const quoted = p.quoted ?? { amountIn: sold, out: now };
   const txs: Hex[] = [];
-  const allowance = (await pub.readContract({ address: m.token, abi: ERC20, functionName: "allowance", args: [seat.account, s.router] })) as bigint;
-  if (allowance < sold) txs.push(await seatCall(core, seat, { target: m.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, maxUint256] }) }));
+  const allowance = (await pub.readContract({ address: m.token, abi: ERC20, functionName: "allowance", args: [seat.account, router] })) as bigint;
+  if (allowance < sold) txs.push(await seatCall(core, seat, { target: m.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [router, maxUint256] }) }));
   onStatus(`Selling ${m.symbol}`);
-  // a HYPE sale pays the tip out of what it brings; a token-pair sale out of the seat's key-note HYPE, while it lasts
-  const tip = s.keeper?.tip ?? 0n;
-  const useTip = isHype(m.pay) ? tip : tip > 0n && (await pub.getBalance({ address: seat.account })) >= tip ? tip : 0n;
-  const o = orderFor(m, "sell", sold, { tip: useTip, tipTo: s.keeper?.address, deadline: await deadlineOf(pub) });
-  const expect = await simulateOrder(pub, s.router, o, seat.account);
-  const call = swapCall({ ...o, minOut: minOutFor(expect, sold, slip, p.quoted) });
+  // a HYPE sale pays the tip out of what it brings; a token-pair sale out of the seat's key-note HYPE
+  const deadline = await deadlineOf(pub);
+  const tip = await tipFor(core, s, seat, router, orderFor(m, "sell", sold, { deadline }));
+  if (!isHype(m.pay) && tip > 0n && (await pub.getBalance({ address: seat.account })) < tip)
+    throw new Error("This holding's seat is out of HYPE for the keeper. Roll it over (a new seat brings new HYPE), then sell.");
+  const o = orderFor(m, "sell", sold, { tip, tipTo: s.keeper?.address, deadline });
+  const expect = await simulateOrder(pub, router, o, seat.account);
+  const call = swapCall({ ...o, minOut: minOutFor(expect, sold, slip, quoted, isHype(m.pay) ? tip : 0n) });
   const before = await payBalance(pub, m.pay, seat.account);
-  txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
+  txs.push(await seatCall(core, seat, { target: router, value: call.value, data: call.data }));
   const got = (await payBalance(pub, m.pay, seat.account)) - before;
   onStatus("Returning it to your private balance");
   txs.push(...(await bringHome(acct, pos, onStatus)));
@@ -492,25 +554,39 @@ export interface FoundPosition extends Position {
   rescuedPay: bigint;
   /** False when the token's market couldn't be read now (a node error, or its pairing closed in the vault for now). */
   known: boolean;
+  /** True when some of its balances couldn't be read now: what it holds is unknown, not empty. Look again later. */
+  unreadable: boolean;
 }
 
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const word = (a: Address) => `0x${a.slice(2).toLowerCase().padStart(64, "0")}` as Hex;
 
-/** Every ERC20 that ever reached `who` (bought, or moved in by a roll-over), from the chain's Transfer logs, in chunks. */
-async function tokensReceived(pub: PublicClient, who: Address, fromBlock: bigint, chunk: bigint): Promise<Address[]> {
+/**
+ * The ERC20s that reached each of these seats the only ways a holding's token or its pairing can: out of one of our
+ * routers (a buy or a sale), from Gloam's vault (a token pairing's unshield), or from another of these seats (a
+ * roll-over). Read from the chain's Transfer logs, in chunks. A Transfer
+ * anyone else makes up (a junk token "sent" to a seat) is never even read.
+ */
+async function tokensReceived(pub: PublicClient, seats: Address[], routers: Address[], fromBlock: bigint, chunk: bigint): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>(seats.map((x) => [lc(x), new Set<string>()]));
+  if (!seats.length) return out;
   const head = await pub.getBlockNumber();
-  const seen = new Set<string>();
-  for (let from = fromBlock; from <= head; from += chunk) {
-    const to = from + chunk - 1n > head ? head : from + chunk - 1n;
-    const logs = (await pub.request({
-      method: "eth_getLogs",
-      params: [{ topics: [TRANSFER_TOPIC, null, word(who)], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }],
-    } as never)) as { address: Address; topics: Hex[] }[];
-    // ERC20 Transfer has 3 topics (an NFT's has 4)
-    for (const l of logs) if (l.topics.length === 3) seen.add(lc(l.address));
-  }
-  return [...seen] as Address[];
+  const groups: Hex[][] = [];
+  for (let i = 0; i < seats.length; i += 50) groups.push(seats.slice(i, i + 50).map(word));
+  // out of a router to these seats, and out of these seats to anywhere (kept only when it reached another seat)
+  const sources = [...routers, PRIVACY.gloamVault, LEGACY_PRIVACY.gloamVault].map(word);
+  const filters: (Hex[] | null)[][] = [...groups.map((g) => [sources, g]), ...groups.map((g) => [g, null])];
+  for (const [senders, to] of filters)
+    for (let from = fromBlock; from <= head; from += chunk) {
+      const end = from + chunk - 1n > head ? head : from + chunk - 1n;
+      const logs = (await pub.request({
+        method: "eth_getLogs",
+        params: [{ topics: [TRANSFER_TOPIC, senders, to], fromBlock: `0x${from.toString(16)}`, toBlock: `0x${end.toString(16)}` }],
+      } as never)) as { address: Address; topics: Hex[] }[];
+      // ERC20 Transfer has 3 topics (an NFT's has 4)
+      for (const l of logs) if (l.topics.length === 3) out.get(lc(`0x${l.topics[2].slice(26)}`))?.add(lc(l.address));
+    }
+  return out;
 }
 
 /** A market for a token whose route can't be read now: it can be moved home or rescued, not traded. */
@@ -521,65 +597,84 @@ function unknownMarket(token: Address, symbol: string, pay: Address): Market {
 
 /**
  * Every holding of this private account, found from the chain alone: its trading seats (recoverSeats, labelled with
- * each router it ever used: the current one and any before it), and in each, every token that reached it by the
- * chain's own Transfer logs (bought there, or moved in by a roll-over). A seat holding nothing, with nothing waiting
- * and nothing at its rescue address, is left out; a seat whose token's market can't be read now is kept (known: false).
+ * each of our routers), and in each, every token that reached it from our routers or from another of its seats (a
+ * buy, a roll-over). A seat holding nothing, with nothing waiting and nothing at its rescue address, is left out; a
+ * seat whose token's market can't be read now is kept (known: false), and so is one whose balances can't be read now
+ * (unreadable: true): one seat never hides the others. Notes a lost device never announced come back first
+ * (recoverNotes).
  */
-export async function recoverPositions(acct: TradeAccount, routers: Address | Address[], o: { logChunk?: bigint; onStatus?: Status } = {}): Promise<FoundPosition[]> {
+export async function recoverPositions(acct: TradeAccount, routers: Address | Address[] = TRADE_ROUTERS, o: { logChunk?: bigint; onStatus?: Status } = {}): Promise<FoundPosition[]> {
   const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const labels = Array.isArray(routers) ? routers : [routers];
   const chunk = o.logChunk ?? 5_000_000n;
+  await recoverNotes(acct, { logChunk: o.logChunk }).catch(() => 0);
   const seats: FoundSeat[] = await recoverSeats(core, { labels, receiveAddress: (n) => rescueAddress(core, n), logChunk: o.logChunk, onStatus: o.onStatus });
+  if (!seats.length) return [];
   const [now, gp] = await Promise.all([pub.getBlock().then((b) => b.timestamp), pub.getGasPrice()]);
   // HYPE at a rescue address below this is only its leftover gas
   const dust = gp * 2n * 100_000n;
   const pays = PAY_ASSETS.filter((a) => !isHype(a)).map(lc);
+  const first = seats.reduce((a, x) => (x.openedBlock < a ? x.openedBlock : a), seats[0].openedBlock);
+  const received = await tokensReceived(pub, seats.map((x) => x.account), labels, first, chunk);
+  const read = (p: Promise<bigint>) => p.catch(() => null);
   const out: FoundPosition[] = [];
   for (const seat of seats) {
-    const rescue = seatRescue(core, seat).address;
-    const home = await acct.receiveAddress(saleReceiveIndex(seat.key.nullifier));
-    const received = await tokensReceived(pub, seat.account, seat.openedBlock, chunk);
-    const traded = received.filter((t) => !pays.includes(lc(t)) && lc(t) !== lc(ASCEND.whype));
-    const payIn = (received.find((t) => pays.includes(lc(t))) as Address | undefined) ?? HYPE;
+    const got = [...(received.get(lc(seat.account)) ?? [])] as Address[];
+    const traded = got.filter((t) => !pays.includes(lc(t)) && lc(t) !== lc(ASCEND.whype));
+    const payIn = (got.find((t) => pays.includes(lc(t))) as Address | undefined) ?? HYPE;
     const expired = now > seat.key.exitAfter;
-    // a token sweep from this seat's receive address whose memo never went out (a device lost mid-sweep): rebuilt here
-    if (!isHype(payIn)) await recoverCollected(acct, saleReceiveIndex(seat.key.nullifier), [payIn], seat.openedBlock).catch(() => 0);
-    const base = async (market: Market, known: boolean) => {
-      const pay = market.pay;
-      const [tokens, rescued, rescuedHype, rescuedPay, atHome, idle] = await Promise.all([
-        isHype(market.token) ? 0n : tokenBalance(pub, market.token, seat.account),
-        isHype(market.token) ? 0n : tokenBalance(pub, market.token, rescue),
-        pub.getBalance({ address: rescue }),
-        isHype(pay) ? 0n : tokenBalance(pub, pay, rescue),
-        Promise.all([pub.getBalance({ address: home }), isHype(pay) ? 0n : tokenBalance(pub, pay, home)]).then(([a, b]) => a + b),
-        Promise.all([pub.getBalance({ address: seat.account }), isHype(pay) ? 0n : tokenBalance(pub, pay, seat.account)]).then(([a, b]) => a + b),
-      ]);
-      return { seat, market, tokens, rescued, rescuedHype: rescuedHype > dust ? rescuedHype : 0n, rescuedPay, known, expired, waiting: atHome > 0n || (tokens === 0n && idle > 0n) };
-    };
-    const found: FoundPosition[] = [];
-    const markets: { market: Market; known: boolean }[] = [];
-    for (const token of traded) {
-      try {
-        markets.push({ market: await findMarket(pub, token), known: true });
-      } catch {
-        // never drop a holding because its market can't be read now: keep it, untradable until it can
-        const symbol = await pub.readContract({ address: token, abi: ERC20, functionName: "symbol" }).catch(() => "");
-        markets.push({ market: unknownMarket(token, symbol as string, payIn), known: false });
+    try {
+      const rescue = seatRescue(core, seat).address;
+      const home = await acct.receiveAddress(saleReceiveIndex(seat.key.nullifier));
+      const base = async (market: Market, known: boolean): Promise<FoundPosition> => {
+        const pay = market.pay;
+        const [tokens, rescued, rescuedHype, rescuedPay, homeHype, homePay, seatHype, seatPay] = await Promise.all([
+          isHype(market.token) ? 0n : read(tokenBalance(pub, market.token, seat.account)),
+          isHype(market.token) ? 0n : read(tokenBalance(pub, market.token, rescue)),
+          read(pub.getBalance({ address: rescue })),
+          isHype(pay) ? 0n : read(tokenBalance(pub, pay, rescue)),
+          read(pub.getBalance({ address: home })),
+          isHype(pay) ? 0n : read(tokenBalance(pub, pay, home)),
+          read(pub.getBalance({ address: seat.account })),
+          isHype(pay) ? 0n : read(tokenBalance(pub, pay, seat.account)),
+        ]);
+        // a balance that couldn't be read is kept as unknown, never taken as empty
+        const unreadable = [tokens, rescued, rescuedHype, rescuedPay, homeHype, homePay, seatHype, seatPay].some((x) => x === null);
+        const n = (x: bigint | null) => x ?? 0n;
+        const idle = n(seatHype) + n(seatPay);
+        return {
+          seat, market, tokens: n(tokens), rescued: n(rescued), rescuedHype: n(rescuedHype) > dust ? n(rescuedHype) : 0n, rescuedPay: n(rescuedPay), known, expired, unreadable,
+          waiting: n(homeHype) + n(homePay) > 0n || (n(tokens) === 0n && idle > 0n),
+        };
+      };
+      const found: FoundPosition[] = [];
+      const markets: { market: Market; known: boolean }[] = [];
+      for (const token of traded) {
+        try {
+          markets.push({ market: await findMarket(pub, token), known: true });
+        } catch {
+          // never drop a holding because its market can't be read now: keep it, untradable until it can
+          const symbol = await pub.readContract({ address: token, abi: ERC20, functionName: "symbol" }).catch(() => "");
+          markets.push({ market: unknownMarket(token, symbol as string, payIn), known: false });
+        }
       }
+      for (const { market, known } of markets) {
+        const f = await base(market, known);
+        if (f.tokens > 0n || f.rescued > 0n || f.unreadable) found.push(f);
+      }
+      if (!found.length) {
+        // nothing bought is left: what's left is the pairing or HYPE (a sale cut off, a buy cut off, or a timed-out
+        // seat), shown under the token it last traded when there is one
+        const last = markets[markets.length - 1];
+        const f = await base(last?.market ?? unknownMarket(HYPE, "", payIn), last?.known ?? true);
+        if (f.waiting || f.rescuedHype > 0n || f.rescuedPay > 0n || f.unreadable) found.push(f);
+      }
+      out.push(...found);
+    } catch {
+      // this seat couldn't be read at all now: kept, so it's looked at again rather than lost from view
+      out.push({ seat, market: unknownMarket(HYPE, "", payIn), tokens: 0n, rescued: 0n, rescuedHype: 0n, rescuedPay: 0n, known: false, expired, waiting: false, unreadable: true });
     }
-    for (const { market, known } of markets) {
-      const f = await base(market, known);
-      if (f.tokens > 0n || f.rescued > 0n) found.push(f);
-    }
-    if (!found.length) {
-      // nothing bought is left: what's left is the pairing or HYPE (a sale cut off, a buy cut off, or a timed-out
-      // seat), shown under the token it last traded when there is one
-      const last = markets[markets.length - 1];
-      const f = await base(last?.market ?? unknownMarket(HYPE, "", payIn), last?.known ?? true);
-      if (f.waiting || f.rescuedHype > 0n || f.rescuedPay > 0n) found.push(f);
-    }
-    out.push(...found);
   }
   return out;
 }
@@ -615,6 +710,8 @@ export async function sellFromRescue(
   const m = pos.market;
   const held = isHype(m.token) ? 0n : await tokenBalance(pub, m.token, rescue.address);
   const canSell = held > 0n && m.sell.length > 0;
+  // the price now, before anything is sent: the bound without a confirmed quote
+  const quoted = canSell ? (p.quoted ?? { amountIn: held, out: await quoteHops(pub, m.sell, held) }) : undefined;
   const gp = await pub.getGasPrice();
   const need = gp * 2n * (canSell ? 900_000n : 150_000n);
   const have = await pub.getBalance({ address: rescue.address });
@@ -636,7 +733,7 @@ export async function sellFromRescue(
     await send(m.token, encodeFunctionData({ abi: ERC20, functionName: "approve", args: [s.router, held] }));
     const o = orderFor(m, "sell", held, { deadline: await deadlineOf(pub) });
     const expect = await simulateOrder(pub, s.router, o, rescue.address);
-    await send(s.router, swapCall({ ...o, minOut: minOutFor(expect, held, slipOf(p.slippageBps), p.quoted) }).data);
+    await send(s.router, swapCall({ ...o, minOut: minOutFor(expect, held, slipOf(p.slippageBps), quoted) }).data);
     sold = held;
   }
   // everything of the pairing, and the HYPE but its last gas, to the seat's receive address

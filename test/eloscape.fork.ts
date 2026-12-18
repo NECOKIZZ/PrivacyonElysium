@@ -139,7 +139,7 @@ try {
 
   // ── Phase 1: Private Play, forced win on block 7 ──────────────────────────
   log("Phase 1 · Private Play: 0.5 HYPE on block 7");
-  const seat1 = await openSeat(core, { amount: parseEther("0.5"), fallbackTo: await fallbackTo(), exitAfter }, (s) => log("   ", s));
+  const seat1 = await openSeat(core, { amount: parseEther("0.5"), fallbackTo: await fallbackTo(), days: 7 }, (s) => log("   ", s));
   const r1 = await waitRoundWithAtLeast(15);
   forcedBlock = 7;
   await seatCall(core, seat1, { target: ELOSCAPE.game, value: playValue(seat1.arrived, [7]), data: deployCall([7]) });
@@ -161,7 +161,7 @@ try {
 
   // ── Phase 1: Private Auto over a few rounds, then stop and collect ────────
   log("Phase 1 · Private Auto: 0.3 HYPE, 0.01 per block on blocks 3 and 4");
-  const seat2 = await openSeat(core, { amount: parseEther("0.3"), fallbackTo: await fallbackTo(), exitAfter }, (s) => log("   ", s));
+  const seat2 = await openSeat(core, { amount: parseEther("0.3"), fallbackTo: await fallbackTo(), days: 7 }, (s) => log("   ", s));
   await waitRoundWithAtLeast(10);
   const perBlock = parseEther("0.01");
   const rounds = seat2.arrived / (perBlock * 2n);
@@ -180,7 +180,7 @@ try {
 
   // ── Phase 2: Sealed Play ──────────────────────────────────────────────────
   log("Phase 2 · Sealed Play: 0.2 HYPE on block 12, sent 6 s before close");
-  const seat3 = await openSeat(core, { amount: parseEther("0.2"), fallbackTo: await fallbackTo(), exitAfter }, (s) => log("   ", s));
+  const seat3 = await openSeat(core, { amount: parseEther("0.2"), fallbackTo: await fallbackTo(), days: 7 }, (s) => log("   ", s));
   let sealedFor = 0n;
   let sendAt = 0;
   const sealed = await sealAndSend(core, [seat3], [12], { onSealed: (_c, at, rid) => ((sendAt = at), (sealedFor = rid)) }, (s) => log("   ", s));
@@ -199,7 +199,7 @@ try {
   check(pieces.map((p) => formatEther(p)).join("+") === "0.2+0.1+0.05", `0.35 splits into ${pieces.map((p) => formatEther(p)).join(" + ")}`);
   const seats: Seat[] = [];
   const used = new Set<bigint>();
-  for (const p of pieces) seats.push(await openSeat(core, { amount: p, fallbackTo: await fallbackTo(), exitAfter, exclude: used }, (s) => log("   ", s)));
+  for (const p of pieces) seats.push(await openSeat(core, { amount: p, fallbackTo: await fallbackTo(), days: 7, exclude: used }, (s) => log("   ", s)));
   // Hardhat's fork answers slower than anvil's, so each relayed send takes longer to land: start the pieces earlier there
   const split = await sealAndSend(core, seats, [20], { jitterSeconds: 3, leadSeconds: useAnvil ? undefined : 12 }, (s) => log("   ", s));
   const distinct = new Set(seats.map((s) => s.account.toLowerCase()));

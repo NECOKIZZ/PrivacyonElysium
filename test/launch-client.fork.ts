@@ -4,6 +4,8 @@
  * traders trade, she claims the creator fees back into her private balance; Kalos is listed through the 48-hour queue
  * and she launches there too. Then she loses her device: a fresh unlock finds every launch from the seed alone
  * (ignoring one faked under her controller), claims, repoints, and brings a launch address's HYPE home.
+ * Also: a retry of a launch that landed pays nothing again; a pad someone else got listed as "Kalos" is never used;
+ * a HYPE fee sweep whose memo never went out is rebuilt by the new device from the chain (recoverNotes).
  *
  *   node scripts/build-launch.mjs && npm run test:launch:client
  */
@@ -12,7 +14,7 @@ import { join } from "node:path";
 import { createPublicClient, createWalletClient, formatEther, formatUnits, http, parseAbi, parseEther, toHex, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { GloamPrivate, elysium, type GloamCore } from "@cloakely/sdk";
-import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, privacyUnlockConfig } from "../projects/eloscape/src/index.js";
+import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, privacyUnlockConfig, recoverNotes } from "../projects/eloscape/src/index.js";
 import { ABI as MONTRA, launchRows, montraAddresses, tokenInfo } from "../projects/montra/src/index.js";
 import { ascendMarket, deployRouter, orderFor, swapCall, type Market } from "../projects/trade/src/index.js";
 import {
@@ -65,16 +67,23 @@ try {
   log(`Fork of Elysium mainnet at block ${await pub.getBlockNumber()} (${useAnvil ? "anvil" : "Hardhat"})`);
 
   // ── deployment ──
-  const { launcher } = await deployLauncher(deployer as never, pub, deployer.account.address, [
+  const L = await deployLauncher(deployer as never, pub, deployer.account.address, [
     { name: "MontraPad", args: PAD_ARGS.MontraPad },
     { name: "AscendPad", args: PAD_ARGS.AscendPad },
   ]);
+  const launcher = L.address;
   const pads = await launcherPads(pub, launcher);
-  check(pads.map((p) => p.name).join(",") === "Montra,Ascend", `deployLauncher lists Montra and Ascend (${launcher})`);
+  check(pads.map((p) => p.name).join(",") === "Montra,Ascend" && pads[0].pad.toLowerCase() === L.pads.Montra!.toLowerCase() && pads[1].pad.toLowerCase() === L.pads.Ascend!.toLowerCase(), `deployLauncher lists Montra and Ascend (${launcher}) and records their pads`);
+  check((await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "opened" })) === true, "and opens the launcher only after both are listed");
 
+  let dropMemos = false;
+  const submit = (call: { kind: string; to: Address; data: Hex }) => {
+    if (dropMemos && call.kind === "memo") return Promise.reject(new Error("the device was lost before the memo went out"));
+    return cloak.submit(call as never);
+  };
   let saved: unknown[] = [];
   const unlock = (records: { load: () => never; save: (x: unknown[]) => void }) =>
-    GloamPrivate.unlock(alice, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit: cloak.submit, logChunk: 50_000n, records } as never);
+    GloamPrivate.unlock(alice, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit, logChunk: 50_000n, records } as never);
   const A = await unlock({ load: () => saved as never, save: (x) => (saved = x) });
   const core = A.cores[0] as GloamCore;
   const privateOf = async (asset: Address, c: GloamCore = core) => (await c.sync(), c.ownNotes(asset).reduce((a, n) => a + n.amount, 0n));
@@ -112,23 +121,41 @@ try {
 
   // ── 1. Montra ──
   log("1. Alice launches privately on Montra (HYPE, 0.5 HYPE first buy)");
-  const k0 = await nextLaunchIndex(pub, core, [launcher]);
+  const k0 = await nextLaunchIndex(pub, core, [L]);
   check(k0 === 0, "a new account starts at launch 0");
   const row = (await launchRows(pub)).find((r) => r.quote.toLowerCase() === HYPE)!;
-  const m = await launchPrivate(core, A as never, launcher, await montraLaunch(pub, { name: "Alice Montra", symbol: "AMON", choice: row.choice, devBuy: parseEther("0.5"), split: { creator: 10_000, holders: 0 } }), k0, step);
+  const m = await launchPrivate(core, A as never, L, await montraLaunch(pub, { name: "Alice Montra", symbol: "AMON", choice: row.choice, devBuy: parseEther("0.5"), split: { creator: 10_000, holders: 0 } }), k0, step);
   check(m.dev === devAccount(core, 0).address && (await devBalance(pub, m)) > 0n, "launched from launch address 0, which holds the first buy's tokens");
   check(routeIndex(core, 0) >= ROUTE_BASE && m.destination === (await A.receiveAddress(routeIndex(core, 0))), "the box pays a receive address at a hashed index (it doesn't count launches)");
   const mTx = await pub.getTransaction({ hash: m.launchTx });
   check(mTx.from.toLowerCase() !== alice.account.address.toLowerCase(), "Alice's wallet sent nothing in the launch");
+  const priv0 = await privateOf(HYPE);
+  const sent0 = await pub.getTransactionCount({ address: m.dev });
+  const again = await launchPrivate(core, A as never, L, await montraLaunch(pub, { name: "Alice Montra", symbol: "AMON", choice: row.choice, devBuy: parseEther("0.5"), split: { creator: 10_000, holders: 0 } }), k0, step);
+  check(again.box === m.box && again.token === m.token, "a retry with the same index returns the launch that landed");
+  check((await privateOf(HYPE)) === priv0 && (await pub.getTransactionCount({ address: m.dev })) === sent0, "and pays nothing again: no cash out, no second launch");
   await tradeMontra(m.token, parseEther("30"));
   await claimInto(m, "Montra");
 
   // ── 2. Ascend, WHYPE then USDC ──
   log("2. Alice launches privately on Ascend (WHYPE with a first buy, then USDC)");
-  const a1 = await launchPrivate(core, A as never, launcher, ascendLaunch({ name: "Alice Ascend", symbol: "AASC", metadataURI: "ipfs://alice-ascend", pairing: "HYPE", devBuy: parseEther("0.5") }), 1, step);
+  const a1 = await launchPrivate(core, A as never, L, ascendLaunch({ name: "Alice Ascend", symbol: "AASC", metadataURI: "ipfs://alice-ascend", pairing: "HYPE", devBuy: parseEther("0.5") }), 1, step);
   check(a1.pad === "Ascend" && (await devBalance(pub, a1)) > 0n, "Ascend WHYPE: launched, first buy's tokens at launch address 1");
   await trade(await ascendMarket(pub, a1.token), parseEther("30"));
-  await claimInto(a1, "Ascend WHYPE");
+  // the device is lost right after this claim's HYPE is shielded, before its sealed memo goes out
+  dropMemos = true;
+  const lostClaim = await claimFees(core, A as never, a1, step);
+  dropMemos = false;
+  check(lostClaim.collected > 0n, `Ascend WHYPE: ${formatEther(lostClaim.collected)} HYPE of fees went into the vault, and its memo never did`);
+  {
+    const D = await unlock({ load: () => [] as never, save: () => {} });
+    const coreD = D.cores[0] as GloamCore;
+    const was = await privateOf(HYPE, coreD);
+    const n = await recoverNotes(D as never, { logChunk: 50_000n });
+    const now = await privateOf(HYPE, coreD);
+    check(n >= 1 && now - was === lostClaim.collected, `a new device rebuilds that HYPE from the seed and the chain alone (+${formatEther(now - was)} HYPE)`);
+    check((await recoverNotes(D as never, { logChunk: 50_000n })) === 0, "running it again finds nothing new");
+  }
 
   await rpc(`${NS}_impersonateAccount`, [PRIVACY.gloamVault]);
   await rpc(`${NS}_setBalance`, [PRIVACY.gloamVault, toHex(parseEther("10"))]);
@@ -136,23 +163,36 @@ try {
   const usdcFloat = await tok(USDC, PRIVACY.gloamVault as Address);
   await wait(await vaultW.writeContract({ address: USDC, abi: ERC20, functionName: "transfer", args: [bob.account.address, usdcFloat / 2n] } as never));
   await rpc(`${NS}_stopImpersonatingAccount`, [PRIVACY.gloamVault]);
-  const a2 = await launchPrivate(core, A as never, launcher, ascendLaunch({ name: "Alice USD", symbol: "AUSD", metadataURI: "ipfs://alice-usd", pairing: "USDC", devBuy: 0n }), 2, step);
+  const a2 = await launchPrivate(core, A as never, L, ascendLaunch({ name: "Alice USD", symbol: "AUSD", metadataURI: "ipfs://alice-usd", pairing: "USDC", devBuy: 0n }), 2, step);
   check(a2.feeAsset === USDC, "Ascend USDC: launched, fees in USDC");
   await trade(await ascendMarket(pub, a2.token), usdcFloat / 2n, USDC);
   await claimInto(a2, "Ascend USDC");
 
   // ── 3. Kalos, listed through the public queue ──
   log("3. Kalos is queued, waits 48 hours, is added, and Alice launches on it");
+  // a pad someone else had queued first under the same name (a compromised admin, say): listed before ours
+  const impostor = (await wait(await stranger.deployContract({ abi: build.KalosPad.abi as never, bytecode: build.KalosPad.bytecode as Hex, args: PAD_ARGS.KalosPad(launcher) } as never))).contractAddress!;
+  await wait(await deployer.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "queuePad", args: [impostor] }));
   const kalosPad = (await wait(await deployer.deployContract({ abi: build.KalosPad.abi as never, bytecode: build.KalosPad.bytecode as Hex, args: PAD_ARGS.KalosPad(launcher) } as never))).contractAddress!;
   await wait(await deployer.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "queuePad", args: [kalosPad] }));
   await rpc("evm_increaseTime", [48 * 3600 + 1]);
   await rpc("evm_mine");
+  await wait(await stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "addPad", args: [impostor] }));
   await wait(await stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "addPad", args: [kalosPad] }));
-  check((await launcherPads(pub, launcher)).some((p) => p.name === "Kalos"), "Kalos is listed");
-  const k3 = await nextLaunchIndex(pub, core, [launcher]);
+  check((await launcherPads(pub, launcher)).filter((p) => p.name === "Kalos").length === 2, "two pads named Kalos are listed: someone else's (2), then ours (3)");
+  const kParams = { name: "Alice Kalos", symbol: "AKAL", metadataURI: "ipfs://alice-kalos", pairing: "HYPE" as const, openMarketCap: parseEther("55"), tier: 0, devBuy: parseEther("0.5") };
+  let refused = false;
+  try {
+    await launchPrivate(core, A as never, L, await kalosLaunch(pub, kParams), 3, step);
+  } catch (e) {
+    refused = /isn't available/.test((e as Error).message);
+  }
+  check(refused, "until our list names our Kalos pad, no launch goes to a pad called Kalos");
+  L.pads.Kalos = kalosPad;
+  const k3 = await nextLaunchIndex(pub, core, [L]);
   check(k3 === 3, "the next launch index follows the three launches");
-  const kl = await launchPrivate(core, A as never, launcher, await kalosLaunch(pub, { name: "Alice Kalos", symbol: "AKAL", metadataURI: "ipfs://alice-kalos", pairing: "HYPE", openMarketCap: parseEther("55"), tier: 0, devBuy: parseEther("0.5") }), k3, step);
-  check(kl.pad === "Kalos" && (await devBalance(pub, kl)) > 0n, "Kalos: launched, first buy's tokens at launch address 3");
+  const kl = await launchPrivate(core, A as never, L, await kalosLaunch(pub, kParams), k3, step);
+  check(kl.pad === "Kalos" && kl.padId === 3 && (await devBalance(pub, kl)) > 0n, "Kalos: launched through our pad (3), not the impostor (2); first buy's tokens at launch address 3");
   const [c0, c1] = [zeroAddress, kl.token];
   const kKey = { currency0: c0, currency1: c1, fee: 8_388_608, tickSpacing: 200, hooks: KALOS.hook };
   await trade({ pad: "montra", token: kl.token, symbol: "AKAL", decimals: 18, pay: zeroAddress, paySymbol: "HYPE", payDecimals: 18, wrapper: zeroAddress, buy: [{ key: kKey, zeroForOne: true }], sell: [{ key: kKey, zeroForOne: false }] } as unknown as Market, parseEther("30"));
@@ -167,12 +207,12 @@ try {
   log("4. Alice loses her device: a fresh unlock, nothing saved");
   const B = await unlock({ load: () => [] as never, save: () => {} });
   const coreB = B.cores[0] as GloamCore;
-  const found = await recoverLaunches(pub, coreB, [launcher]);
+  const found = await recoverLaunches(pub, coreB, [L]);
   const sig = (l: PrivateLaunch) => `${l.k}:${l.pad}:${l.token}:${l.box}:${l.feeAsset}:${l.destination}`.toLowerCase();
   const want = [m, a1, a2, kl].map(sig).sort().join("|");
   check(found.map(sig).sort().join("|") === want, `the seed alone finds all 4 launches with their pads, boxes, fee assets and destinations (${found.map((l) => `${l.pad}#${l.k}`).join(", ")})`);
   check(!found.some((l) => l.box === fakeBox), "the launch faked under her controller is skipped");
-  check((await nextLaunchIndex(pub, coreB, [launcher])) === 4, "the new device's next launch index is 4");
+  check((await nextLaunchIndex(pub, coreB, [L])) === 4, "the new device's next launch index is 4");
   const kalosFound = found.find((l) => l.pad === "Kalos")!;
   check((await feeView(pub, kalosFound)).claimable > 0n, "the Kalos box has fees to claim");
   await claimInto(kalosFound, "Kalos, from the new device", B, coreB);

@@ -121,6 +121,12 @@ try {
   const count = async () => (await pub.readContract({ ...L, functionName: "padCount" })) as bigint;
   check((await count()) === 2n, "Montra (0) and Ascend (1) are listed at once, before any launch");
   check(await reverts(stranger.writeContract({ ...L, functionName: "queuePad", args: [kalosPad] })), "only the admin can queue a launchpad");
+  // nobody can launch before the admin opens the launcher, so nobody can push a pad of the setup into the queue
+  check(await reverts(stranger.writeContract({ ...L, functionName: "launch", args: [0n, "0x", { controller: stranger.account.address, destination: stranger.account.address }, toHex(1n, { size: 32 })], gas: 3_000_000n } as never)), "no launch before the launcher is opened");
+  check(await reverts(stranger.writeContract({ ...L, functionName: "open" })), "only the admin opens it");
+  await wait(await admin.writeContract({ ...L, functionName: "open" }));
+  check((await pub.readContract({ ...L, functionName: "opened" })) === true, "the admin opens it once both pads are listed");
+  check(await reverts(admin.writeContract({ ...L, functionName: "open" })), "it opens once");
   const impl = (await pub.readContract({ ...L, functionName: "boxImplementation" })) as Address;
   check(await reverts(stranger.writeContract({ address: impl, abi: C.CloakLaunchBox.abi, functionName: "initialize", args: [stranger.account.address, stranger.account.address] })), "the box implementation can't be taken over");
 
@@ -313,8 +319,12 @@ try {
 
   // ── 6. The admin ──
   console.log("\n6. The admin role");
+  const late = await deploy("MontraPad", [launcher, MONTRA_REGISTRY]);
+  await wait(await admin.writeContract({ ...L, functionName: "queuePad", args: [late] }));
   await wait(await admin.writeContract({ ...L, functionName: "renounceAdmin" }));
   check(await reverts(admin.writeContract({ ...L, functionName: "queuePad", args: [stranger.account.address] })), "after renouncing, no pad can ever be queued");
+  await later(48 * 3600 + 60);
+  check(await reverts(stranger.writeContract({ ...L, functionName: "addPad", args: [late] })), "nor added: a pad queued before the admin gave up is never listed, even after its 48 hours");
   check((await bal(zeroAddress, launcher)) === 0n, "the launcher holds no money");
 } catch (e) {
   failures++;
