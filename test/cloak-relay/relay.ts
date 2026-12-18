@@ -4,6 +4,9 @@
  */
 // @ts-ignore Cloak's plain JavaScript module, copied as is
 import { createGloamRelay } from "./gloam.mjs";
+// @ts-ignore Cloak's plain JS
+import { createSaleCheck } from "./sales.mjs";
+import { deployments } from "@cloakely/sdk";
 import type { Address, Hex, PublicClient, WalletClient } from "viem";
 
 const list = (s: string) => s.split(",") as Address[];
@@ -27,6 +30,18 @@ export interface RelayLog {
   refused: { kind: string; to: Address; why: string }[];
 }
 
+/** Cloak's keeper's sale check on mainnet: its launch factories and its drop, escrow drop and OTC factories. */
+export function cloakSaleCheck(pub: PublicClient): (a: Address) => Promise<boolean> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const d: any = (deployments as any)[99901];
+  const b = d.gloam?.baseline ?? {};
+  return createSaleCheck({
+    publicClient: pub,
+    launchFactories: [d.factory, b.premiumLaunchFactory ?? d.factory, b.ramsesLaunchFactory],
+    listFactories: [d.dropFactory, d.escrowDropFactory, d.premiumDropFactory, d.premiumEscrowDropFactory, d.otc?.saleFactory],
+  });
+}
+
 /**
  * Cloak's relay, sending from `wallet` (the relay's own wallet on the fork). `sender` names the caller for its
  * per-caller budgets (the keeper passes the caller's IP). Budgets are the relay's defaults unless given.
@@ -36,6 +51,8 @@ export function cloakRelay(pub: PublicClient, wallet: WalletClient, opts: { send
     publicClient: pub,
     walletClient: wallet,
     ...CLOAK_MAINNET_RELAY,
+    // bids are relayed only on sales Cloak's factories made, read as Cloak's keeper reads them (index.mjs)
+    isCloakSale: cloakSaleCheck(pub),
     ...(opts.hourlySpendWei !== undefined ? { hourlySpendWei: opts.hourlySpendWei } : {}),
     log: opts.log ?? (() => {}),
   }) as (body: { to: string; data: string }, ctx?: { sender?: string }) => Promise<Hex>;
