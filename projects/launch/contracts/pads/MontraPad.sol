@@ -118,16 +118,19 @@ contract MontraPad is PadBase {
     /** Run by the box (delegatecall): Montra's hook or the splitter pays the box. */
     function pull(bytes calldata data) external {
         (address hook, bytes32 poolId, address splitter) = abi.decode(data, (address, bytes32, address));
+        uint256 g = gasleft();
         if (splitter == address(0)) {
-            try IMontraHook(hook).claim(poolId, address(this)) {} catch {}
+            try IMontraHook(hook).claim(poolId, address(this)) {} catch { _enoughGas(g); }
         } else {
-            try IMontraSplitter(splitter).distribute() {} catch {}
+            try IMontraSplitter(splitter).distribute() {} catch { _enoughGas(g); }
             uint256 due;
+            g = gasleft();
             try IMontraSplitter(splitter).owed(address(this)) returns (uint256 o) {
                 due = o;
-            } catch {}
+            } catch { _enoughGas(g); }
             if (due > 0) {
-                try IMontraSplitter(splitter).collect(address(this), due) {} catch {}
+                g = gasleft();
+                try IMontraSplitter(splitter).collect(address(this), due) {} catch { _enoughGas(g); }
             }
         }
     }

@@ -98,6 +98,7 @@ contract KalosPad is PadBase {
         uint256[] memory slots = new uint256[](1);
         ids[0] = poolId;
         slots[0] = slot;
-        try IKalosHook(hook).claim(ids, slots, address(this)) {} catch {}
+        uint256 g = gasleft();
+        try IKalosHook(hook).claim(ids, slots, address(this)) {} catch { _enoughGas(g); }
     }
 }

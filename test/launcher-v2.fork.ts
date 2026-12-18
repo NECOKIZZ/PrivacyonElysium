@@ -13,7 +13,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import {
-  concat, createPublicClient, createWalletClient, decodeAbiParameters, decodeEventLog, encodeAbiParameters, formatEther, formatUnits, http, keccak256, parseAbi,
+  concat, createPublicClient, encodeFunctionData, createWalletClient, decodeAbiParameters, decodeEventLog, encodeAbiParameters, formatEther, formatUnits, http, keccak256, parseAbi,
   parseAbiParameters, parseEther, toHex, zeroAddress, type Abi, type Address, type Hex, type PublicClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -184,6 +184,9 @@ try {
   const mGot = await bal(ml.token, bob.account.address);
   await wait(await bob.writeContract({ address: ml.token, abi: ERC20, functionName: "approve", args: [mRouter, mGot] }));
   await wait(await bob.writeContract({ address: mRouter, abi: MONTRA.router, functionName: "swapExactIn", args: [{ key: mInfo.key, zeroForOne: !mInfo.buyZeroForOne, amountIn: mGot, minAmountOut: 0n, recipient: bob.account.address, deadline: 2n ** 40n }] }));
+  const est = await pub.estimateGas({ account: stranger.account.address, to: mBox, data: encodeFunctionData({ abi: C.CloakLaunchBox.abi, functionName: "claim" }) });
+  note(`a claim is estimated at ${est} gas`);
+  check(await reverts(stranger.writeContract({ address: mBox, abi: C.CloakLaunchBox.abi, functionName: "claim", gas: est / 2n } as never)), "a claim sent with too little gas fails, rather than skipping Montra's fees");
   await claimBy(mBox, zeroAddress, m1.destination, "Montra");
 
   // the controller-signed claim with a gas refund

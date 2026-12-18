@@ -7,128 +7,134 @@ Part A is the technical spec: what was built, how, with which contracts and rule
 plain words, with examples and scenarios. Part C is recovery (what happens when a device is lost), in both forms.
 Part D is what's still to do.
 
+This replaces the first, Montra-only launcher (`projects/montra/contracts/CloakMontraLauncher.sol`), which was never
+deployed. Its design carries over; it is now one launcher for every launchpad.
+
 ---
 
 ## Part A: technical spec
 
 ### A.1 What it does
 
-A creator launches a token on Montra (Ascend next) and pays for it from their **private balance** in Gloam's vault.
-On chain, nothing names the creator's wallet: not the launch, not the token's creator, not where the fees go.
+A creator launches a token on a launchpad (Montra, Ascend, Kalos, and more later) and pays for it from their
+**private balance** in Gloam's vault. On chain, nothing names the creator's wallet: not the launch, not the token's
+creator, not where the fees go.
 
 ### A.2 Code and contracts
 
 | Piece | Where | What it is |
 |---|---|---|
-| Launch library | `projects/montra/src/index.ts` | Builds, sends, claims, recovers. Imports only the shared base (`projects/eloscape`: vault config, seats, `collectAsset`). |
-| CloakMontraLauncher | `projects/montra/contracts/CloakMontraLauncher.sol` | The shared launcher. It is the "creator" Montra sees for every private launch, so the creator field names no one. |
-| CloakFeeBox | `projects/montra/contracts/CloakFeeBox.sol` | One per launch (a minimal clone). Receives the creator's share of fees; can only forward to the creator's receive address. Permanent, ownerless. |
-| CloakLaunchEscrow | `projects/montra/contracts/CloakLaunchEscrow.sol` | The one-time drop-off for the escrow path (A.6). |
-| Builder code | `builderSuffix("cloak")` | Montra Builders attribution (ERC-8021) on every launch. |
+| Launch library | `projects/launch/src/index.ts` | Launches, claims, repoints, recovers. The same code for every launchpad. |
+| Launchpad modules | `projects/launch/src/pads/{montra,ascend,kalos}.ts` | Turn the creator's choices into a launch for that launchpad (`PadLaunch`). |
+| CloakLauncher | `projects/launch/contracts/CloakLauncher.sol` | The one launcher. It makes the fee box and hands the launch to the launchpad's adapter. Keeps the list of adapters. |
+| Pad adapters | `projects/launch/contracts/pads/{MontraPad,AscendPad,KalosPad}.sol` | One small contract per launchpad: how to launch there with the box as fee recipient, and how the box pulls its fees. |
+| CloakLaunchBox | `projects/launch/contracts/CloakLaunchBox.sol` | One per launch (a minimal clone). Takes the creator fees and can only forward them to the creator's receive address. Permanent, ownerless. |
+| Build | `npm run build:launch` | solc 0.8.28, into `projects/launch/src/contracts.json`. |
 
-None is deployed on mainnet yet (`MONTRA_LAUNCHER` is empty): an independent review comes first (umbrella spec,
-phase 4).
+None is deployed on mainnet yet (`LAUNCHERS` is empty): an independent review of the new launcher comes first.
 
-### A.3 Which pairs can be launched against
+### A.3 Launchpads, and how new ones are added
+
+Every launchpad gets an adapter (`ICloakPad`) that keeps the same rules:
+
+- it launches only when the launcher calls it, with the launch's HYPE;
+- it uses exactly the salt the launcher gives it (bound to the sender, A.6);
+- the box is a creator-fee recipient exactly once, and nothing else in the launch can point fees elsewhere;
+- the first buy's tokens and every leftover (HYPE, wrapped HYPE, the pairing) go back to the sender; the pad keeps nothing;
+- `pull()` is run by the box (by delegatecall) and only calls the launchpad to bring the box's fees in.
+
+| Launchpad | Contract it calls | Pairings the vault can take back | First buy | Fees come in | How the box pulls |
+|---|---|---|---|---|---|
+| Montra | the factory from Montra's registry (`launchWith`, our builder code appended) | HYPE, KNTQ, USDC | HYPE pairing only | the pairing | hook `claim`, or the fee splitter |
+| Ascend | EscrowFactory (`0x63f6…4d19`) | WHYPE, USDC | WHYPE pairing only (the pad wraps it) | WHYPE (the box unwraps it to HYPE) or USDC | launchpad `collect`, then the creator escrow's `claim` |
+| Kalos | factory `0x1331…Bad62E`, this chain only | HYPE, USDC | HYPE pairing only | the pairing | hook `claim` for the box's slot |
+
+**Listing (the only admin power).** Pads are added and never removed or changed. A pad can't reach a box made before
+it (each box keeps the pad it was made with). Until the first launch, the admin adds pads at once: Montra and Ascend
+at deployment. After that, the admin can only *queue* a pad, which anyone can add once **48 hours** have passed, in
+public. The admin can also cancel a queued pad, hand the role on (offer and accept), or give it up for good. The admin
+holds no money and can't touch boxes, pads, launches or anyone's funds. It should be a multisig.
+
+**Kalos goes live this way.** The launcher deploys with Montra and Ascend. Kalos's adapter is queued after go-live,
+and is added 48 hours later. Adding Boxer, Ellis Pump or the next launchpad is the same: one adapter contract (about
+100 lines), one module in `src/pads/`, a fork test, then the queue.
+
+### A.4 Which pairs can be launched against
 
 A launch's creator fees are paid in the token it is paired with. They must be able to go back into the private balance,
-so **a launch may be paired only with an asset Gloam's vault holds**. Today those are HYPE, KNTQ and USDC. This is
-read live: `launchRows` keeps only Montra's active pairings whose `depositLimit` in the vault is above zero, and
-`launchPrivate` refuses any other. If the vault lists another asset tomorrow, it shows up with no code change.
+so **a launch may be paired only with an asset Gloam's vault holds**: HYPE, KNTQ and USDC today. `launchPrivate`
+checks the fee asset against the vault's live deposit limit and refuses any other. The launch itself is always paid in
+HYPE (the launchpad's fee and the first buy, sent as value; anything unused comes back).
 
-| Pairing | Launch paid with | First buy at launch | Creator fees come in |
-|---|---|---|---|
-| HYPE (Montra's native pools) | private HYPE | yes, in HYPE | HYPE |
-| KNTQ | private HYPE (Montra's launch fee is HYPE) | no: buy it privately right after, with trading (it becomes a holding) | KNTQ |
-| USDC | private HYPE | no: same as KNTQ | USDC |
-
-The launch itself is always paid in HYPE, because Montra's launch fee is HYPE (`launchFee()`, sent as value).
-
-### A.4 Keys: everything comes from the private account
+### A.5 Keys: everything comes from the private account
 
 The private account's seed (`core.keys.noteSeed`) gives, for the creator's k-th launch (k = 0, 1, 2, …):
 
-- **launch address** `devAccount(core, k)`: an ordinary address that sends the launch and keeps the first buy's tokens
-  and a little gas. Key = `keccak256("cloak-montra-dev-v1", seed, k)` mod the curve order.
-- **fee controller** `feeController(core, k)`: never sends a transaction; it only signs two kinds of message for the
-  fee box (a claim with a gas refund, and a repoint). Key from tag `"cloak-montra-feebox-v1"`.
-- **fee destination**: receive address number `FEE_ROUTE_BASE + k` (2,000,000,000 + k) of the private account. A
-  receive address belongs to the account; whatever arrives there can be shielded into the private balance by its owner
-  key (CloakReceive), and the relay sends that shield.
+- **launch address** `devAccount(core, k)` (tag `"cloak-launch-dev-v2"`): an ordinary address that sends the launch,
+  keeps the first buy's tokens and a little gas, and sends the claims.
+- **box controller** `boxController(core, k)` (tag `"cloak-launch-controller-v2"`): never sends a transaction; it
+  only signs a claim with a gas refund, and a repoint.
+- **fee destination**: receive address number `routeIndex(core, k)` of the private account. The index is hashed from
+  the seed and k (2^41 plus a 40-bit hash), because a receive address's index is public when it shields, and plain
+  indexes (base + k) would count a creator's launches. Repoint j uses `routeIndex(core, k, j)`.
 
-`nextLaunchIndex` finds the first unused k (it reads the launcher's `Launched` events by controller), so a failed launch
-doesn't use up its index and the next try reuses it.
+`nextLaunchIndex` finds the first unused k: after every launch recovery finds, and after every launch address that
+holds money or has sent anything (a failed launch's money is never mixed with a new one).
 
-### A.5 The live path: `launchPrivate` (direct)
+### A.6 Launching: `launchPrivate`
 
-1. **Cost.** `launchCost(devBuy)` = Montra's `launchFee` + the first buy + a gas reserve of today's gas price × 2 ×
-   (3,000,000 launch gas + 4 fee claims × 260,000). The note that pays it is that plus Gloam's exit fee (`grossFor`).
-2. **Cash out.** One private HYPE note leaves the vault to the launch address (a plain cash out, sent by the relay).
-   If an earlier try already funded the address, nothing is cashed out again.
-3. **Launch.** The launch address calls `launcher.launchDirect(params, choice, {controller, destination}, suffix)`
-   with `value = launchFee + devBuy`. The launcher:
-   - checks the factory against Montra's registry;
-   - creates the fee box (CREATE2 from controller + salt, so `predictBox` knows its address in advance) and points the
-     launch's creator fee route at it (`boxRoute`: the box alone, or a Montra fee splitter when the creator shares
-     with holders or a builder slot);
-   - calls Montra's `launchWith` as the creator, with the builder code appended;
-   - sends the first buy's tokens to the launch address.
-4. **Event.** `Launched(token, poolId, controller, box, splitter)`: this is how recovery finds it.
+1. **Choose.** A launchpad module builds the `PadLaunch`: `montraLaunch(pub, input)`, `ascendLaunch(input)`,
+   `kalosLaunch(pub, input)`. Each checks the launchpad's own rules (Montra's live opening, Kalos's market-cap bounds
+   and pause, no first buy on a token pairing).
+2. **Cost.** `launchCost` = the HYPE sent + gas for the launch and 4 claims at twice today's gas price, plus Gloam's
+   exit fee on the note.
+3. **Cash out.** One private HYPE note leaves the vault to the launch address (sent by the relay). Skipped when an
+   earlier try already funded it.
+4. **Launch.** The launch address calls `launcher.launch(padId, params, {controller, destination}, salt)`. The launcher
+   binds the salt to the sender (`keccak(sender, salt)`), makes the box at a CREATE2 address from the controller and
+   that bound salt (`predictBox` gives it in advance, so the params can name it), and calls the pad, which launches.
+5. **Event.** `Launched(token, controller, sender, padId, poolId, box)`, with token, controller and sender indexed.
 
-Fee split (`split`): creator / holders / builder slot, in basis points summing to 10,000. Montra caps the builder
-slot at 20% of the creator side. All-creator launches skip the splitter.
+**Why the salt is bound to the sender.** Someone who copies a launch transaction and sends it themselves gets a
+different box (and a different launchpad salt). Their copy names the creator's box in its fee route, which isn't
+theirs, so the pad refuses it, and the creator's own launch still goes through. Nobody can take over a creator's box
+or make their launch fail by copying it.
 
-### A.6 The other path: the escrow launch (built, not live)
+Measured on a fork: about 1.2M gas on Montra, 5.5M on Ascend, 2.0M on Kalos.
 
-`prepareEscrowLaunch` / `sendEscrowLaunch`: one note is unshielded straight to a **one-time escrow** whose address
-CREATE2 derives from the note, every field of the launch, a refund note, a one-time exit key and a deadline (Gloam's
-GloamMontraLauncher pattern). The launcher opens the escrow and launches in the same transaction. Changing anything
-gives a different escrow, so the vault rejects the copied proof. If the launch can't happen, anyone can trigger the
-refund note back into the vault; failing that, the exit key signs the money out. This needs a relay that sends the
-launcher's call. Cloak's relay doesn't, so the direct path is live, and the escrow path waits for our keeper to serve it.
+### A.7 Creator fees: `claimFees`
 
-### A.7 Creator fees: `claimFeeBox`
-
-- **HYPE pair.** The launch address sends `claimWithRefund(refund, 0, deadline, sig)`, signed by the controller. The
-  box pulls the fees (from Montra's hook, or the splitter), pays the sender's gas back out of them, and forwards the
-  rest to the destination. The destination is shielded (`collectReceived`). A claim only runs if the fees cover 1.5×
-  their gas; what's already waiting is shielded either way.
-- **Token pair (KNTQ, USDC).** The box holds no HYPE to refund gas from, so the launch address sends the open `claim()`
-  and `sweep(token)` itself, paying the gas from what it kept (topped up from the private balance if short). The token
-  at the destination is shielded with `collectAsset` (the vault's deposit limits are respected; what doesn't fit waits
-  there for the next sweep).
-- **Repoint.** `repointFeeBox` points future fees at another receive address (`FEE_ROUTE_BASE + k + j × 100,000,000`),
-  or outside if the creator wants. It's signed by the controller.
+- **HYPE fees** (Montra or Kalos HYPE pairings, Ascend WHYPE). The controller signs `claimWithRefund(refund,
+  refundTo = the launch address, …)`. The box pulls the fees, unwraps WHYPE, pays the launch address back for gas, and
+  forwards the rest to the destination, which is then shielded (`collectReceived`). It only claims when the fees are
+  worth at least 1.5 times the gas. What's already waiting is shielded either way.
+- **Token fees** (KNTQ, USDC). The box has no HYPE to refund from, so the launch address sends the open `claim()`
+  itself and pays the gas. The token at the destination is shielded with `collectAsset`, within the vault's deposit
+  limits; what doesn't fit waits for the next sweep.
+- **What's claimable** (`feeView`) is read by running `claim()` as a call, so it is right for every launchpad.
+- **Gas.** A pull that fails for want of gas makes the claim fail (the box and pads check what's left after a failed
+  call), so a claim sent with too little gas can't quietly skip the fees. Some launchpads still swallow such a failure
+  deep inside their own code (Ascend does), so `claimGasOf` raises the gas until a claim brings what a claim with
+  plenty of gas brings.
+- **Repoint.** `repointBox` points future fees at another receive address of the launch, or outside if the creator
+  wants. It is signed by the controller.
 - Anyone may call `claim()`; it can only ever pay the destination.
 
-### A.8 The first buy's tokens: `sellDevTokens`
+### A.8 The first buy's tokens, and leftover gas
 
-They sit at the launch address. `sellDevTokens(k, share)` sells them through Montra's own router. The launch address
-signs, the slippage limit is 3%, and the proceeds are paid straight to the launch's receive address and shielded.
+The first buy's tokens stay at the launch address (`devBalance`); selling them is trading's job. `reclaimLaunchAddress`
+sends a launch address's spare HYPE to the launch's receive address in one plain transfer, and the relay shields it.
 
-### A.9 Leftover gas: `reclaimLaunchAddress`
-
-The launch address sends what it no longer needs to its receive address in one plain transfer (measured; a receive
-address already used is a small contract, so a few tens of thousands of gas), and the relay shields it. It used to shield by itself, which costs a post-quantum deposit's gas (about 18M) and left about 0.03 HYPE
-behind per launch; now only the transfer's own gas stays.
-
-### A.10 What anyone can see
+### A.9 What anyone can see
 
 | Seen on chain | Links to the creator's wallet? |
 |---|---|
 | A vault cash out to a fresh address | No: the vault's proof hides which note paid |
 | That address launching through the launcher | No: the address is new and derived from the private seed |
-| Montra's creator field | The shared launcher, the same for every private launch |
+| The launchpad's creator field | The launchpad's adapter, the same for every private launch there |
 | Fees going to a fee box, then to a receive address, then into the vault | No: the receive address belongs to the private account, not the wallet |
+| The receive address's index | A hash: it doesn't count launches |
 | The first buy at the launch address | Visible as a holder, unlinked |
-
-### A.11 Ascend (next, not built)
-
-From the fork proof (`test/ascend-probe.fork.ts`): Ascend's EscrowFactory lets a third party pay. Slot 1 is the fee
-recipient (a contract is fine) and slot 2 receives the first buy. Its fee claims are open to anyone and pay WHYPE.
-Ascend accepts WHYPE, KNTQ and USDC pairings (plus others the vault doesn't hold). The plan (umbrella spec, phase 3) is
-a launcher v2 with an Ascend adapter and a fee box v2 that unwraps WHYPE, keeping the same key scheme so recovery works
-the same.
 
 ---
 
@@ -137,71 +143,70 @@ the same.
 ### B.1 The picture
 
 Think of **Gloam's vault** as a big shared safe used by everybody. Your **private balance** is your share of what's in
-it. Nobody looking at the safe can tell whose share is whose. When money leaves the safe, nobody can tell whose
-share it came out of.
+it. Nobody looking at the safe can tell whose share is whose. When money leaves the safe, nobody can tell whose share
+it came out of.
 
 Launching privately means: money comes out of the safe, does the launch, and the fees the launch earns go back into
 the safe, without your wallet ever showing up.
 
 The pieces:
 
-- **The launcher** is a common contract that does every private launch. On Montra, it's listed as the token's
-  creator. Because it's the creator of *every* private launch, the creator field tells nobody anything: like
-  every parcel showing the same courier company instead of a sender's name.
+- **The launcher** is one common contract that does every private launch, on any launchpad it knows.
+- **An adapter** is a small plug for each launchpad: one for Montra, one for Ascend, one for Kalos. On each launchpad,
+  the adapter shows as the token's creator, for *every* private launch there, so the creator field tells nobody
+  anything: like every parcel showing the same courier company instead of a sender's name.
 - **The launch address** is a fresh, single-use address made just for this one launch, worked out from your private
-  account. It's like a prepaid card bought for one purchase: it gets just enough money, does its one job, and
-  keeps the change.
-- **The fee box** is like a post-office box with a forwarding order you can't change by accident: whatever arrives is
-  forwarded to one address of yours, and nowhere else, forever. No one owns it, so no one can steal from it.
-- **Your receive address** is like a numbered deposit slot belonging to your private account. Money dropped there
-  can be put into the safe under your name, and only you can do that.
+  account. It's like a prepaid card bought for one purchase.
+- **The fee box** is like a post-office box with a forwarding order: whatever arrives is forwarded to one address of
+  yours, and nowhere else, forever. No one owns it, so no one can steal from it.
+- **Your receive address** is like a numbered deposit slot belonging to your private account. Money dropped there can
+  be put into the safe under your name, and only you can do that. The slot numbers are scrambled, so nobody can count
+  your launches from them.
 
-### B.2 Example: Alice launches LHYP, paired with HYPE
+### B.2 Adding a launchpad
 
-1. Alice has 15 HYPE in her private balance. She fills in name, symbol, picture, picks a HYPE pairing, and asks for a
-   0.3 HYPE first buy.
-2. The app works out the cost: Montra's launch fee + 0.3 HYPE + a little gas money. One private note of that size
-   leaves the vault to her brand-new launch address. Anyone watching sees "the vault paid some address", and that's
-   all.
-3. The launch address asks the launcher to launch. The launcher makes LHYP's fee box, tells Montra "the creator's
-   fees go to that box", and launches. Montra records the launcher as creator. The 0.3 HYPE first buy lands at the
-   launch address.
-4. Bob and others trade LHYP. Every trade pays a fee; Alice's share piles up for her fee box.
-5. Alice taps "Claim fees". The fee box pulls the fees, pays back the gas, and forwards the rest to her receive
-   address, which is put into the safe. Her private balance goes up by about 0.078 HYPE (that's what it was on the
-   fork). Her wallet never moved.
+New launchpads get a new adapter. Before the launcher's first launch, the team adds adapters straight away (Montra and
+Ascend). After that, a new adapter has to be announced publicly and wait 48 hours before it can be switched on, so
+everyone can look at it first. Adapters are never removed or swapped, and a new adapter can't touch any fee box made
+before it. That's how Kalos will be added after go-live, and how Boxer or Ellis Pump would be.
 
-### B.3 Example: Alice launches LKNQ, paired with KNTQ
+### B.3 Example: Alice launches on Montra, paired with HYPE
 
-The same, with two differences:
-- The launch is still paid in HYPE (Montra's launch fee is HYPE), but there's **no first buy at launch** on a KNTQ pair.
-  If Alice wants some of her own token, she buys it privately right after with private KNTQ, using trading. It then
-  shows up as one of her holdings like any other.
-- Her fees come in KNTQ. Claiming sends the KNTQ from the box to her receive address, and it's put into the safe as
-  private KNTQ (2.27 KNTQ on the fork).
+1. Alice has 40 HYPE in her private balance. She picks Montra, fills in name, symbol and picture, picks a HYPE
+   pairing, and asks for a 0.5 HYPE first buy.
+2. The app works out the cost: Montra's launch fee + 0.5 HYPE + a little gas money. One private note of that size
+   leaves the safe to her brand-new launch address. Anyone watching sees "the safe paid some address", and that's all.
+3. The launch address asks the launcher to launch. The launcher makes the fee box, and Montra's adapter launches with
+   "the creator's fees go to that box". The first buy lands at the launch address.
+4. People trade. Every trade pays a fee; Alice's share piles up for her fee box.
+5. Alice taps "Claim fees". The box pulls the fees, pays back the gas, and forwards the rest to her receive address,
+   which goes into the safe. On the fork, after 30 HYPE of trading, her private balance went up by 0.36 HYPE. Her
+   wallet never moved.
 
-### B.4 Example: why only HYPE, KNTQ and USDC
+### B.4 Example: Ascend with USDC, and Kalos
 
-Montra offers dozens of pairings (stock tokens, other launch tokens, …). But if Alice launched against, say, a
-stock token, her fees would arrive in that stock token. The safe doesn't hold it, so the fees could never become
-private. Her only choice would be to receive them at a public address. So the launch screen only offers pairings the
-safe holds. If the safe adds a new asset, the screen offers it automatically.
+- **Ascend, USDC pairing.** The launch is paid in HYPE (Ascend charges no launch fee; it's just gas), with no first buy.
+  Fees come in USDC: claiming sends the USDC to her receive address, and it goes into the safe as private USDC.
+- **Ascend, HYPE pairing.** Ascend pays fees in wrapped HYPE; the fee box unwraps it, so Alice gets plain private HYPE.
+- **Kalos.** Alice picks a starting market cap within Kalos's limits (15 to 1,500 HYPE today) and a fee tier. It works
+  like Montra.
 
 ### B.5 Scenarios
 
-- **The launch fails half way** (Montra refuses, the price moved, the connection dropped). The HYPE is sitting at the
-  launch address. Tapping "Launch" again uses that same address and money; nothing is paid twice. Or "Bring it back"
-  returns it to the private balance.
-- **Someone copies Alice's launch transaction and changes it** (escrow path). The changed launch points at a different
-  escrow, so the vault refuses the proof. Nothing happens.
+- **The launch fails half way.** The HYPE is sitting at the launch address. Tapping "Launch" again uses that same
+  address and money; nothing is paid twice. Or "Bring it back" returns it to the private balance.
+- **Someone copies Alice's launch transaction** and sends it first. Their copy gets a different box, so it fails, and
+  Alice's own launch goes through.
+- **Someone fakes a launch "for" Alice** (using her box signer's public address). Her app only believes launches sent
+  by her own launch addresses, so it ignores the fake.
 - **Someone calls Alice's fee box "claim"** for her. Fine: the box can only pay Alice's address. They paid the gas,
-  Alice got the fees.
+  Alice got the fees. If they send it with too little gas, it just fails.
 - **Alice wants her fees to go elsewhere.** She repoints the box: to another of her receive addresses (still private),
   or outside if she chooses.
-- **The fees are tiny.** A HYPE-pair claim waits until the fees are worth 1.5 times the gas, so she never loses money
+- **The fees are tiny.** A HYPE claim waits until the fees are worth 1.5 times the gas, so she never loses money
   claiming.
-- **The safe is full for KNTQ right now** (it has a total limit per asset). The KNTQ waits at her receive address, and
-  the next claim or sweep moves it in.
+- **The safe is full for USDC right now** (it has a total limit per asset). The USDC waits at her receive address, and
+  the next claim moves it in.
 
 ---
 
@@ -215,37 +220,36 @@ chain:
 | Lost on the device | Found again by |
 |---|---|
 | The private balance | The SDK re-reads the vault's sealed memos (`GloamPrivate.unlock` with no saved records). |
-| Which launches exist | `recoverLaunches(launcher)`: for k = 0, 1, 2, …, derive the fee controller and look up `Launched` events with it; stop after 5 indexes in a row with none. |
-| Each launch's fee box, splitter, token, pairing | From the same `Launched` event, the token and its hook (`quote` = the pairing). |
-| Where fees go | The box's `destination()`; `destinationIndex` tries the original and up to 8 repoints. |
+| Which launches exist | `recoverLaunches(pub, core, launchers)`: for k = 0, 1, 2, …, the `Launched` events with k's controller **and** sent by k's launch address, on every launcher in the list; stop after 5 indexes in a row with no launch and no money at the launch address. |
+| Each launch's box, token, pool, launchpad, fee asset | The `Launched` event, and the box's own fields (`pad`, `feeAsset`, `wrapped`, `destination`). |
+| Where fees go | The box's `destination()`; `destinationIndex` tries the launch's own receive address and up to 8 repoints. |
 | The launch address and its key | `devAccount(core, k)`. |
-| The first buy's tokens | `devBalance` at the launch address; `sellDevTokens` sells them. |
-| Unclaimed fees | `claimFeeBox`, from any device. |
+| The first buy's tokens | `devBalance` at the launch address. |
+| Unclaimed fees | `claimFees`, from any device. |
 | Leftover gas or a failed launch's money | `reclaimLaunchAddress(k)`. |
-| An escrow launch that never landed | Its refund note (kept until it lands) or `launchExit` with the one-time exit key. |
 
-**Proved on a fork** (`npm run test:lost-device`). Alice launches LHYP (HYPE, with a first buy) and LKNQ (KNTQ), Bob
-trades both, and Alice trades and has a sale cut off. Then the device is wiped. A new device with only her wallet:
-finds her private balance exactly; finds both launches; claims 0.078 HYPE and 2.27 KNTQ of fees into the private
-balance; sells the first buy's 4.98M LHYP for 0.34 HYPE, private; brings both launch addresses' gas home. Her wallet
-sent nothing after her first deposits.
+**Proved on a fork** (`npm run test:launch:client`). Alice launches on Montra (HYPE), Ascend (WHYPE, then USDC) and,
+after Kalos is queued and added 48 hours later, on Kalos. Traders trade each, and she claims fees into her private
+balance. A stranger fakes a launch under her first box's signer. Then she loses her device. A fresh unlock finds all
+four launches (and not the fake), with the right launchpads, boxes and fee assets, and the next free index. She claims
+Kalos's fees, repoints the Montra box and claims again, and brings a launch address's leftover gas home.
 
 ### C.2 In plain words
 
 Your private account is like a master key. Every launch's pieces (the prepaid launch address, the fee box's signer,
 the deposit slot) are cut from that master key in a fixed order: launch 0, launch 1, launch 2… A new phone can cut the
-same keys again and check the chain: "was there a launch with key 0? yes. Key 1? yes. Key 2? no… no… no… done."
-Then it knows every launch, its fee box, and what's waiting, and can claim, sell or bring back everything.
+same keys again and check the chain: "was there a launch sent by address 0? yes. Address 1? yes. Address 2? no… no…
+no… done." Then it knows every launch, on every launchpad, its fee box, and what's waiting, and can claim or bring back
+everything.
 
 **What you must not lose is your wallet**: the master key is made from it. Losing the phone, the browser or the app
-data is fine. Losing the wallet itself means losing the master key, as with any wallet.
+data is fine.
 
 ---
 
 ## Part D: still to do
 
-- Deploy the launcher after an independent review.
-- Ascend: launcher v2 + Ascend adapter + fee box v2 (unwraps WHYPE).
-- Serve the escrow path from our keeper, so a launch is one relayed transaction with no launch address.
-- The web launch screen: show the pairings from `launchRows` (now only vault-held ones). For a KNTQ or USDC pairing,
-  offer the first buy as an immediate private buy.
+- An independent review of the new launcher, box and adapters; then deploy with Montra and Ascend (admin: a multisig),
+  and queue Kalos after go-live.
+- The web launch screen on the new client: pick a launchpad, then its pairings and options.
+- Retire the old Montra-only launcher code in `projects/montra` once the new one is live.

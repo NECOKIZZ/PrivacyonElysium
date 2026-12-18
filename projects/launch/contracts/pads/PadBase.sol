@@ -23,6 +23,7 @@ abstract contract PadBase is ICloakPad {
     error NativeRefused();
     error PayFailed();
     error BadParams(string why);
+    error OutOfGas();
 
     constructor(address launcher_) {
         launcher = launcher_;
@@ -54,6 +55,14 @@ abstract contract PadBase is ICloakPad {
         if (a == 0) return;
         (bool ok, bytes memory ret) = token.call(abi.encodeCall(IERC20Pad.transfer, (to, a)));
         if (!ok || (ret.length > 0 && !abi.decode(ret, (bool)))) revert PayFailed();
+    }
+
+    /**
+     * After a call in pull() failed: if it failed for want of gas (it then leaves at most 1/64 of what it had), revert,
+     * so a claim sent with too little gas fails instead of skipping the launchpad's fees (and gas estimates are right).
+     */
+    function _enoughGas(uint256 before) internal view {
+        if (gasleft() <= before / 63) revert OutOfGas();
     }
 
     function _bubble(bool ok, bytes memory ret) internal pure {

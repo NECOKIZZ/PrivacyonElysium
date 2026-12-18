@@ -88,7 +88,9 @@ contract AscendPad is PadBase {
     /** Run by the box (delegatecall): the launchpad's fees to the escrow, the escrow's share to the box. */
     function pull(bytes calldata data) external {
         (address lp, bytes32 poolId, address escrow) = abi.decode(data, (address, bytes32, address));
-        try IAscendLaunchpad(lp).collect(poolId) {} catch {}
-        try IAscendEscrow(escrow).claim(address(this)) {} catch {}
+        uint256 g = gasleft();
+        try IAscendLaunchpad(lp).collect(poolId) {} catch { _enoughGas(g); }
+        g = gasleft();
+        try IAscendEscrow(escrow).claim(address(this)) {} catch { _enoughGas(g); }
     }
 }

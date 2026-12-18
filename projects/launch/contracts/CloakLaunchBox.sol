@@ -51,6 +51,7 @@ contract CloakLaunchBox {
     error RefundTooHigh(uint256 refund, uint256 available);
     error PayFailed();
     error Reentered();
+    error OutOfGas();
 
     modifier nonReentrant() {
         if (locked == 1) revert Reentered();
@@ -141,8 +142,10 @@ contract CloakLaunchBox {
     // best effort: a claim with nothing owed (or a launchpad that's down) still forwards what's here
     function _pull() private {
         if (pad == address(0)) return;
+        uint256 g = gasleft();
         (bool ok,) = pad.delegatecall(abi.encodeCall(ICloakPad.pull, (pullData)));
-        ok;
+        // a pull that ran out of gas (at most 1/64 left) fails the claim, rather than skipping the fees
+        if (!ok && gasleft() <= g / 63) revert OutOfGas();
         if (wrapped != address(0)) {
             uint256 w = IERC20Box(wrapped).balanceOf(address(this));
             if (w > 0) IWrappedBox(wrapped).withdraw(w);
