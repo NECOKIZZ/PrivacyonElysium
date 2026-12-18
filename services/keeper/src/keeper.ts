@@ -14,6 +14,8 @@ import type { Address, Hex, PublicClient, WalletClient } from "viem";
 import { deployments } from "@cloakely/sdk";
 // @ts-ignore Cloak's plain JavaScript module, copied as is (cloak/README)
 import { createGloamRelay } from "../cloak/gloam.mjs";
+// @ts-ignore Cloak's plain JavaScript module, copied as is (cloak/README)
+import { createSaleCheck, saleFactoriesOf } from "../cloak/sales.mjs";
 import { createSeatRelay, type SeatApp } from "./seats.js";
 
 export { createSeatRelay, type SeatApp } from "./seats.js";
@@ -45,6 +47,8 @@ export interface KeeperOptions {
   relayWallet: WalletClient;
   /** Sends seat calls. A separate key, so each has its own nonces. */
   seatWallet: WalletClient;
+  /** The seat wallet keeps at least this (default 0.2 HYPE). */
+  seatReserveWei?: bigint;
   apps: SeatApp[];
   /** Each part's hourly budget (default 1 HYPE each). */
   hourlySpendWei?: bigint;
@@ -55,13 +59,16 @@ export type Relay = (body: { to: Address; data: Hex }, ctx?: { sender?: string; 
 
 export function createKeeper(o: KeeperOptions) {
   const log = o.log ?? (() => {});
-  const seats = createSeatRelay({ publicClient: o.publicClient, walletClient: o.seatWallet, bids: SEAT_ESCROWS, apps: o.apps, hourlySpendWei: o.hourlySpendWei, log });
+  if (o.relayWallet.account!.address.toLowerCase() === o.seatWallet.account!.address.toLowerCase()) throw new Error("the relay and seat wallets must be different keys (their nonces would collide)");
+  const seats = createSeatRelay({ publicClient: o.publicClient, walletClient: o.seatWallet, bids: SEAT_ESCROWS, apps: o.apps, hourlySpendWei: o.hourlySpendWei, reserveWei: o.seatReserveWei, log });
   const cloak = createGloamRelay({
     publicClient: o.publicClient,
     walletClient: o.relayWallet,
     ...CLOAK_MAINNET_RELAY,
     ...(o.hourlySpendWei !== undefined ? { hourlySpendWei: o.hourlySpendWei } : {}),
-    // no sale check: bid accounts never reach this part (seat escrows go to seats.ts below)
+    // Cloak's own sale check: bids on Cloak's other escrows are relayed only for sales Cloak's factories made, exactly
+    // as Cloak's keeper does (our seats' escrows never reach this part: they go to seats.ts below)
+    isCloakSale: createSaleCheck({ publicClient: o.publicClient, ...saleFactoriesOf((deployments as unknown as Record<number, unknown>)[99901]) }),
     log,
   }) as Relay & { stats?: () => unknown };
   const relay: Relay = (body, ctx = {}) => (body && typeof body.to === "string" && seats.serves(body.to) ? seats(body, ctx) : cloak(body, ctx));

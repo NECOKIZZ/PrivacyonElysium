@@ -5,15 +5,22 @@
  *
  * A call is sent only when all of these hold:
  *  - it's one of the escrow's owner-signed or timeout calls: ownerCall, finish, exit, exitAfterTimeout;
- *  - the seat's key names one of our apps (its `auction`), and its note has left the vault (the seat is funded);
+ *  - the seat's key names one of our apps (its `auction`), and the vault really paid this seat: an Unshield of the
+ *    key's own note to the key's own account (which binds the whole key) (a spent note alone isn't enough: anyone could pair
+ *    a public nullifier with a key of their own and get an empty "seat" for free);
  *  - an ownerCall goes to one of that app's contracts, approves one of them, moves a token out (transfer), or pays
- *    the keeper back (plain HYPE to the keeper's own address);
- *  - it passes a simulation, and a call that carries no proof stays under a gas cap;
- *  - the seat hasn't used up its calls for the day, the caller its share of the hour, and the keeper its hourly budget.
+ *    the keeper back (plain HYPE to the keeper's own address). A call to anything but the app's contracts (a token's
+ *    transfer or approve) gets a small gas cap, so a contract of an attacker's own can't run long on our gas;
+ *  - exits name at most a few tokens;
+ *  - it passes a simulation (again just before it's sent), and stays under a gas cap; only `finish` (which carries
+ *    proofs) may be sent in parts;
+ *  - the seat hasn't used up its calls for the day, the caller its share of the hour (failed sends included, with a
+ *    smaller share of their own), and the keeper its hourly budget, with a reserve it never spends.
+ * Every send is charged at what it really cost, whether it landed or reverted.
  * The escrow checks the owner's signature itself; a made-up key or a bad signature fails the simulation and costs
  * nothing. Sends go one at a time from the seat wallet (its own nonce line).
  */
-import { decodeFunctionData, encodeFunctionData, parseAbi, toFunctionSelector, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
+import { decodeFunctionData, encodeFunctionData, keccak256, pad, parseAbi, parseEther, toFunctionSelector, zeroAddress, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import { PROOF_STAGE_NOT_READY_MESSAGE, cloakStagePlan, proofStageReady, remainingWrites, writtenParts } from "@cloakely/sdk";
 // @ts-ignore Cloak's plain JavaScript module, copied as is (cloak/README)
 import { makeQueue } from "../cloak/sendQueue.mjs";
@@ -39,6 +46,15 @@ type Fn = "ownerCall" | "finish" | "exit" | "exitAfterTimeout";
 /** How many of each a seat gets in a day: plenty for real use (a trade is two or three calls), not a loop. */
 const PER_SEAT_DAY: Record<Fn, number> = { ownerCall: 60, finish: 8, exit: 4, exitAfterTimeout: 3 };
 const DAY_MS = 86_400_000;
+/** Gloam's vault: Unshield(bytes32 indexed nullifier, address indexed asset, address indexed to, uint256 amount). */
+const UNSHIELD_TOPIC = "0x30b76ac0da56cfe7d189cac50fddb8605587482a710e09bbf79ef47e5ef8c300" as Hex;
+/** A call to anything but the app's own contracts is a token's transfer or approve: well under this. */
+const OUTSIDE_GAS_CAP = 200_000n;
+/** An exit names at most this many tokens (a seat holds its token and its pairing). */
+const MAX_EXIT_TOKENS = 4;
+/** Gas one staged part costs at most (a 24 KB data contract), for the reservation. */
+const PART_GAS = 6_000_000n;
+const FORWARD_GAS = 15_000_000n;
 
 export interface SeatApp {
   /** Shown in logs. */
@@ -62,6 +78,14 @@ export interface SeatRelayOptions {
   senderPct?: bigint;
   /** Calls without a proof (ownerCall, exits) above this much gas are refused (default 3M). */
   noProofGasCap?: bigint;
+  /** The seat wallet never spends below this (default 0.2 HYPE). */
+  reserveWei?: bigint;
+  /** One caller's failed sends may cost at most this percent of the hour's budget (default 10). */
+  revertPct?: bigint;
+  /** Seat calls waiting to be sent at once, at most (default 32); more are told to retry. */
+  maxQueued?: number;
+  /** How long a send may wait for its receipt before it's replaced (default 180 s). */
+  receiptTimeoutMs?: number;
   log?: (...a: unknown[]) => void;
 }
 
@@ -78,7 +102,15 @@ export function createSeatRelay(o: SeatRelayOptions) {
   const hourly = o.hourlySpendWei ?? 10n ** 18n;
   const senderPct = o.senderPct ?? 60n;
   const gasCap = o.noProofGasCap ?? 3_000_000n;
+  const reserve = o.reserveWei ?? parseEther("0.2");
+  const revertPct = o.revertPct ?? 10n;
+  const maxQueued = o.maxQueued ?? 32;
+  const receiptTimeout = o.receiptTimeoutMs ?? 180_000;
   const log = o.log ?? (() => {});
+  let queued = 0;
+  const reverted = new Map<string, bigint>();
+  /** Seats whose funding was found (the account): checked once. */
+  const funded = new Set<string>();
   const inTurn = makeQueue() as <T>(fn: () => Promise<T>) => Promise<T>;
   const perSeat = new Map<string, { day: number; n: number }>();
   const inflight = new Set<string>();
@@ -93,6 +125,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
       windowStart = Date.now();
       spent = 0n;
       bySender.clear();
+      reverted.clear();
     }
   };
 
@@ -101,22 +134,46 @@ export function createSeatRelay(o: SeatRelayOptions) {
     return new Set(t.map(lc));
   }
 
-  /** Why an ownerCall from this app's seat isn't ours to send, or null when it is. */
-  async function refuseCall(app: SeatApp, target: Address, value: bigint, data: Hex): Promise<string | null> {
-    if (lc(target) === lc(me)) return data === "0x" || data === "0x00" ? null : "only plain HYPE goes to the keeper";
+  /**
+   * Why an ownerCall from this app's seat isn't ours to send (`why`), or that it is; `outside` when it goes to
+   * something other than the app's own contracts (a token's approve or transfer), which gets the small gas cap.
+   */
+  async function refuseCall(app: SeatApp, target: Address, value: bigint, data: Hex): Promise<{ why: string | null; outside: boolean }> {
+    if (lc(target) === lc(me)) return { why: data === "0x" || data === "0x00" ? null : "only plain HYPE goes to the keeper", outside: true };
     const allowed = await targetsOf(app);
-    if (allowed.has(lc(target))) return null;
+    if (allowed.has(lc(target))) return { why: null, outside: false };
     const sel = data.slice(0, 10).toLowerCase();
-    if (value === 0n && sel === APPROVE) {
+    // exactly the 68 bytes of approve(address,uint256) or transfer(address,uint256): no padding to run long on
+    if (value !== 0n || data.length !== 2 + 8 + 128) return { why: `a ${app.name} seat's calls go only to ${app.name}'s contracts`, outside: true };
+    if (sel === APPROVE) {
       const { args } = decodeFunctionData({ abi: ERC20, data });
-      return allowed.has(lc(args[0] as Address)) ? null : `an approval only for ${app.name}'s contracts`;
+      return { why: allowed.has(lc(args[0] as Address)) ? null : `an approval only for ${app.name}'s contracts`, outside: true };
     }
     // a token out of the seat: to a new seat when one is rolled over, a game's reward to the player's choice
-    if (value === 0n && sel === TRANSFER) return null;
-    return `a ${app.name} seat's calls go only to ${app.name}'s contracts`;
+    if (sel === TRANSFER) return { why: null, outside: true };
+    return { why: `a ${app.name} seat's calls go only to ${app.name}'s contracts`, outside: true };
   }
 
-  async function check(body: { to: Address; data: Hex }): Promise<{ fn: Fn; account: Address; app: SeatApp; staged: boolean }> {
+  /** Did the vault pay this very seat: an Unshield of the key's note, in HYPE, to the key's own account? */
+  async function paid(vault: Address, k: { nullifier: Hex }, account: Address): Promise<boolean> {
+    if (funded.has(lc(account))) return true;
+    const logs = await pub.getLogs({
+      address: vault,
+      topics: [UNSHIELD_TOPIC, k.nullifier, pad(zeroAddress), pad(account)],
+      fromBlock: 0n,
+      toBlock: "latest",
+    } as never);
+    // the recipient is the key's own account, which binds every field of the key (amount included): a key made up
+    // around someone else's note can't name an account that note paid. (The logged amount is after the vault's fee.)
+    const ok = (logs as unknown[]).length > 0;
+    if (ok) {
+      if (funded.size > 100_000) funded.clear();
+      funded.add(lc(account));
+    }
+    return ok;
+  }
+
+  async function check(body: { to: Address; data: Hex }): Promise<{ fn: Fn; account: Address; app: SeatApp; staged: boolean; cap: bigint }> {
     let d;
     try {
       d = decodeFunctionData({ abi: SEAT_ABI, data: body.data });
@@ -124,23 +181,36 @@ export function createSeatRelay(o: SeatRelayOptions) {
       throw fail(400, "not a seat call this keeper serves");
     }
     const fn = d.functionName as Fn;
-    const k = d.args[0] as { nullifier: Hex; auction: Address };
+    const k = d.args[0] as { nullifier: Hex; amount: bigint; auction: Address };
     const app = apps.get(lc(k.auction));
     if (!app) throw fail(400, "not a seat of an app this keeper serves");
-    const account = (await pub.readContract({ address: body.to, abi: READ, functionName: "accountFor", args: [d.args[0] as never] })) as Address;
+    let account: Address;
     let vault = vaultOf.get(lc(body.to));
-    if (!vault) {
-      vault = (await pub.readContract({ address: body.to, abi: READ, functionName: "hypeVault" })) as Address;
-      vaultOf.set(lc(body.to), vault);
+    try {
+      account = (await pub.readContract({ address: body.to, abi: READ, functionName: "accountFor", args: [d.args[0] as never] })) as Address;
+      if (!vault) {
+        vault = (await pub.readContract({ address: body.to, abi: READ, functionName: "hypeVault" })) as Address;
+        vaultOf.set(lc(body.to), vault);
+      }
+    } catch {
+      throw fail(400, "not a seat this keeper can read");
     }
-    if (!(await pub.readContract({ address: vault, abi: READ, functionName: "isSpent", args: [k.nullifier] }))) throw fail(400, "this seat isn't funded yet");
+    if (!(await paid(vault, k, account).catch(() => false))) throw fail(400, "this seat isn't funded (no deposit from the vault to it)");
+    let cap = gasCap;
     if (fn === "ownerCall") {
       const [, target, value, data] = d.args as unknown as [unknown, Address, bigint, Hex];
-      const why = await refuseCall(app, target, value, data);
-      if (why) throw fail(400, why);
+      const r = await refuseCall(app, target, value, data);
+      if (r.why) throw fail(400, r.why);
+      if (r.outside) cap = OUTSIDE_GAS_CAP;
+    }
+    if (fn === "exit" || fn === "exitAfterTimeout") {
+      const tokens = (fn === "exit" ? d.args[2] : d.args[1]) as Address[];
+      if (tokens.length > MAX_EXIT_TOKENS) throw fail(400, `an exit names at most ${MAX_EXIT_TOKENS} tokens`);
     }
     const staged = !!cloakStagePlan(await pub.getChainId(), body.to, body.data);
-    return { fn, account, app, staged };
+    // only finish carries proofs: anything else that large is padding
+    if (staged && fn !== "finish") throw fail(413, "too large for this call");
+    return { fn, account, app, staged, cap };
   }
 
   /**
@@ -150,7 +220,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
   async function relay(body: { to: Address; data: Hex }, ctx: { sender?: string; dryRun?: boolean } = {}): Promise<Hex | null> {
     if (!body || typeof body.to !== "string" || typeof body.data !== "string" || !/^0x[0-9a-fA-F]*$/.test(body.data)) throw fail(400, "malformed request");
     if (!bids.has(lc(body.to))) throw fail(400, "not an escrow this keeper serves");
-    const { fn, account, app, staged } = await check(body);
+    const { fn, account, app, staged, cap } = await check(body);
     const dayKey = `${fn}:${lc(account)}`;
     const day = Math.floor(Date.now() / DAY_MS);
     const c = perSeat.get(dayKey);
@@ -164,52 +234,103 @@ export function createSeatRelay(o: SeatRelayOptions) {
     } catch (e) {
       throw fail(400, `this call would fail: ${(e as { shortMessage?: string }).shortMessage ?? (e as Error).message}`);
     }
-    if (!staged && fn !== "finish" && gas > gasCap) throw fail(400, "this call costs more gas than the keeper pays for");
+    if (!staged && gas > (fn === "finish" ? gasCap * 4n : cap)) throw fail(400, "this call costs more gas than the keeper pays for");
     if (ctx.dryRun) return null;
 
     roll();
     const sender = ctx.sender ?? "anonymous";
     const price = await pub.getGasPrice();
-    const guess = (staged ? 25_000_000n : (gas * 12n) / 10n) * price;
+    let guessGas = (gas * 12n) / 10n;
+    if (staged) {
+      const plan = cloakStagePlan(await pub.getChainId(), body.to, body.data)!;
+      guessGas = BigInt(remainingWrites(plan, await writtenParts(pub, plan)).length) * PART_GAS + FORWARD_GAS;
+    }
+    const guess = guessGas * price;
     if (spent + reserved + guess > hourly) throw fail(503, "the keeper's hourly budget is spent, try again later");
     if ((bySender.get(sender) ?? 0n) + guess > (hourly * senderPct) / 100n) throw fail(429, "you've used your share of the keeper this hour");
-    const lockKey = `${lc(body.to)}:${body.data.length}:${body.data.slice(0, 600)}:${body.data.slice(-200)}`;
+    if ((reverted.get(sender) ?? 0n) > (hourly * revertPct) / 100n) throw fail(429, "too many of your calls failed this hour");
+    if ((await pub.getBalance({ address: me })) < reserve + reserved + guess) throw fail(503, "the keeper is low on gas, try again later");
+    if (queued >= maxQueued) throw fail(503, "the keeper is busy, try again in a moment");
+    const lockKey = `${lc(body.to)}:${keccak256(body.data)}`;
     if (inflight.has(lockKey)) throw fail(409, "this call is already being sent");
     inflight.add(lockKey);
     reserved += guess;
+    queued++;
+    let cost = 0n;
+    let landed = false;
     try {
-      const { hash, cost } = await inTurn(async () => {
+      const hash = await inTurn(async () => {
         const before = await pub.getBalance({ address: me });
-        const send = async (to: Address, data: Hex, g?: bigint) => {
-          const h = await wallet.sendTransaction({ account: wallet.account!, chain: wallet.chain, to, data, ...(g ? { gas: g } : {}) });
-          const r = await pub.waitForTransactionReceipt({ hash: h });
-          if (r.status !== "success") throw fail(400, `reverted on chain (${h})`);
+        try {
+          const send = async (to: Address, data: Hex, g?: bigint) => {
+            const h = await wallet.sendTransaction({ account: wallet.account!, chain: wallet.chain, to, data, ...(g ? { gas: g } : {}) });
+            const r = await waitOrReplace(h);
+            if (r !== "success") throw fail(400, `reverted on chain (${h})`);
+            return h;
+          };
+          let h: Hex;
+          if (!staged) {
+            // again, just before sending: the chain may have moved since the first check
+            let g: bigint;
+            try {
+              g = await pub.estimateGas({ account: me, to: body.to, data: body.data });
+            } catch (e) {
+              throw fail(400, `this call would fail: ${(e as { shortMessage?: string }).shortMessage ?? (e as Error).message}`);
+            }
+            if (g > (fn === "finish" ? gasCap * 4n : cap)) throw fail(400, "this call costs more gas than the keeper pays for");
+            h = await send(body.to, body.data, (g * 12n) / 10n);
+          } else {
+            // too large for one transaction (post-quantum proofs): the parts go to Gloam's proof stage first, then forward
+            const plan = cloakStagePlan(await pub.getChainId(), body.to, body.data)!;
+            if (!(await proofStageReady(pub, plan.stage))) throw fail(503, PROOF_STAGE_NOT_READY_MESSAGE);
+            await pub.call({ account: me, to: body.to, data: body.data }).catch((e) => {
+              throw fail(400, `this call would fail: ${(e as { shortMessage?: string }).shortMessage ?? (e as Error).message}`);
+            });
+            for (const w of remainingWrites(plan, await writtenParts(pub, plan))) await send(plan.stage, w.data as Hex);
+            h = await send(plan.stage, plan.forward as Hex);
+          }
+          landed = true;
           return h;
-        };
-        let h: Hex;
-        if (!staged) h = await send(body.to, body.data, (gas * 12n) / 10n);
-        else {
-          // too large for one transaction (post-quantum proofs): the parts go to Gloam's proof stage first, then forward
-          const plan = cloakStagePlan(await pub.getChainId(), body.to, body.data)!;
-          if (!(await proofStageReady(pub, plan.stage))) throw fail(503, PROOF_STAGE_NOT_READY_MESSAGE);
-          for (const w of remainingWrites(plan, await writtenParts(pub, plan))) await send(plan.stage, w.data as Hex);
-          h = await send(plan.stage, plan.forward as Hex);
+        } finally {
+          // every send is charged at what it cost: one that reverts costs gas too
+          cost = before - (await pub.getBalance({ address: me }).catch(() => before));
         }
-        return { hash: h, cost: before - (await pub.getBalance({ address: me })) };
       });
-      spent += cost;
-      bySender.set(sender, (bySender.get(sender) ?? 0n) + cost);
       const cur = perSeat.get(dayKey);
       perSeat.set(dayKey, { day, n: cur && cur.day === day ? cur.n + 1 : 1 });
       log(`[seats] ${app.name} ${fn} ${account} ${hash} cost ${cost}`);
       return hash;
     } finally {
+      if (cost > 0n) {
+        spent += cost;
+        bySender.set(sender, (bySender.get(sender) ?? 0n) + cost);
+        if (!landed) reverted.set(sender, (reverted.get(sender) ?? 0n) + cost);
+      }
       reserved -= guess;
+      queued--;
       inflight.delete(lockKey);
     }
   }
 
-  const stats = () => ({ spentWei: spent, budgetWei: hourly, address: me });
+  /**
+   * A send's receipt, or, if it doesn't land in time (dropped, underpriced), the same nonce replaced by an empty send
+   * to ourselves at twice the price, so one stuck send can't hold every later one behind it.
+   */
+  async function waitOrReplace(h: Hex): Promise<"success" | "reverted" | "replaced"> {
+    try {
+      return (await pub.waitForTransactionReceipt({ hash: h, timeout: receiptTimeout })).status;
+    } catch (e) {
+      log(`[seats] ${h} didn't land in time, replacing it: ${(e as Error).message?.split("\n")[0]}`);
+      const tx = await pub.getTransaction({ hash: h }).catch(() => null);
+      if (!tx) return "replaced"; // never reached the node: its nonce is free
+      const price = ((await pub.getGasPrice()) * 2n > (tx.gasPrice ?? 0n) * 2n ? (await pub.getGasPrice()) * 2n : (tx.gasPrice ?? 0n) * 2n) + 1n;
+      const r = await wallet.sendTransaction({ account: wallet.account!, chain: wallet.chain, to: me, value: 0n, nonce: tx.nonce, gasPrice: price, gas: 21_000n } as never);
+      await pub.waitForTransactionReceipt({ hash: r, timeout: receiptTimeout }).catch(() => {});
+      return "replaced";
+    }
+  }
+
+  const stats = () => ({ spentWei: spent, budgetWei: hourly, address: me, queued });
   return Object.assign(relay, { stats, serves: (to: string) => bids.has(lc(to)) });
 }
 

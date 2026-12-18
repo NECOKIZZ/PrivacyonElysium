@@ -227,6 +227,19 @@ try {
   const fake = encodeFunctionData({ abi: parseAbi(["function ownerCall((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address target, uint256 value, bytes data, bytes signature)"]), functionName: "ownerCall", args: [fakeKey as never, router, 0n, "0x", "0x"] });
   const r4 = await fails(keeper.relay({ to: b4.position.seat.bids, data: fake }));
   check(!!r4 && /not a seat of an app/.test(r4), `a seat of an app the keeper doesn't serve: "${r4}"`);
+  // review fixes: a free "seat" made from someone's public nullifier, padded calls, oversized calls
+  const stolenKey = { ...b4.position.seat.key, ownerKey: bob.account.address };
+  const stolen = encodeFunctionData({ abi: parseAbi(["function ownerCall((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address target, uint256 value, bytes data, bytes signature)"]), functionName: "ownerCall", args: [stolenKey as never, router, 0n, "0x", "0x"] });
+  const r5 = await fails(keeper.relay({ to: b4.position.seat.bids, data: stolen }));
+  check(!!r5 && /isn't funded/.test(r5), `a key of one's own on someone else's spent note (a free empty seat): "${r5}"`);
+  const padded = await signSeatCall(core, b4.position.seat, { target: M.token, data: (encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [bob.account.address, 1n] }) + "00".repeat(64)) as Hex });
+  const r6 = await fails(keeper.relay({ to: b4.position.seat.bids, data: padded.tx }));
+  check(!!r6 && /go only to/.test(r6), `a transfer padded with extra data: "${r6}"`);
+  const huge = await signSeatCall(core, b4.position.seat, { target: router, data: (swapCall(orderFor(M, "sell", 1n)).data + "00".repeat(120_000)) as Hex });
+  const r7 = await fails(keeper.relay({ to: b4.position.seat.bids, data: huge.tx }));
+  check(!!r7 && /too large/.test(r7), `an ownerCall padded past one transaction (only finish may be sent in parts): "${r7}"`);
+  const st = keeper.stats().seats as { spentWei: bigint };
+  check(st.spentWei > 0n, `every send is charged, landed or not (seat part spent ${formatEther(st.spentWei)} HYPE this hour)`);
   const tips = (await pub.getBalance({ address: seater.account.address })) - tipsBefore;
   note(`the seat wallet's net over sections 4 to 7 (tips in, gas out): ${formatEther(tips)} HYPE`);
 
