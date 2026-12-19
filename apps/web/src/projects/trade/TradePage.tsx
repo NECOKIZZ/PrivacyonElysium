@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatUnits, isAddress, parseEther, parseUnits, type Address, type WalletClient } from "viem";
 import { fromJson, toJson } from "@cloakely/sdk";
 import {
-  HYPE, KNTQ, PAY_ASSETS, TRADE_DAYS, TRADE_ROUTER, USDC, buyPrivately, bringHome, findMarket, positionView, quote, quoteHops, recoverPositions, rescueAfterTimeout, rollOver, routersOf, sellFromRescue,
+  HYPE, KNTQ, PAY_ASSETS, TRADE_DAYS, TRADE_ROUTER, USDC, buyPrivately, bringHome, findMarket, positionView, quote, quoteHops, recoverPositions, keeperTipTo, rescueAfterTimeout, rollOver, routersOf, sellFromRescue,
   sellPrivately, type FoundPosition, type Market, type Position, type TradeAccount, type TradeSetup,
 } from "@privacy-for-elysium/trade";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
@@ -19,8 +19,18 @@ import { unlockPrivate, type Private } from "../../privacy";
 
 const EXPLORER = "https://elysium.kinetiq.xyz/explorer/address/";
 const ROUTER = (import.meta.env.VITE_TRADE_ROUTER as Address | undefined) ?? TRADE_ROUTER;
-const SETUP: TradeSetup | null = ROUTER ? { router: ROUTER, keeper: KEEPER_TIP_TO && isAddress(KEEPER_TIP_TO) ? { address: KEEPER_TIP_TO, tip: parseEther(KEEPER_TIP) } : undefined } : null;
-const READY = !!SETUP && !!KEEPER_URL;
+// the keeper's tip address comes from the keeper itself on unlock (keeperTipTo); no trade starts without it
+let SETUP: TradeSetup | null = null;
+const READY = !!ROUTER && !!KEEPER_URL;
+async function setupTrading(): Promise<TradeSetup | null> {
+  if (!ROUTER || !KEEPER_URL) return null;
+  const address = await keeperTipTo(KEEPER_URL).catch(() => (KEEPER_TIP_TO && isAddress(KEEPER_TIP_TO) ? KEEPER_TIP_TO : null));
+  return (SETUP = address ? { router: ROUTER, keeper: { address, tip: parseEther(KEEPER_TIP) } } : null);
+}
+const need = (): TradeSetup => {
+  if (!SETUP) throw new Error("The keeper isn't answering, so trading is off for now.");
+  return SETUP;
+};
 const ASSETS: { addr: Address; symbol: string; decimals: number }[] = [
   { addr: HYPE, symbol: "HYPE", decimals: 18 },
   { addr: KNTQ, symbol: "KNTQ", decimals: 18 },
@@ -171,10 +181,10 @@ export function TradePage() {
       const u = await unlockPrivate(w, KEEPER_URL);
       setP(u);
       setStatus("");
-      if (!SETUP) return;
+      if (!(await setupTrading())) return setStatus("The keeper isn't answering, so trading is off for now.");
       // holdings this device doesn't know (a new device, cleared storage): found again from the chain
       (async () => {
-        const found = await recoverPositions(u.priv as unknown as TradeAccount, routersOf(SETUP), { logChunk: 5_000_000n });
+        const found = await recoverPositions(u.priv as unknown as TradeAccount, routersOf(need()), { logChunk: 5_000_000n });
         const bk = tradeBook(u.address);
         const b = bk.load();
         const known = new Set(b.positions.map(idOf));
@@ -194,14 +204,14 @@ export function TradePage() {
   // ── actions ────────────────────────────────────────────────────────────────
   const buy = () =>
     run(`Buying ${market!.symbol} privately`, async () => {
-      const r = await buyPrivately(acct!, SETUP!, market!, { amount: amountIn, slippageBps: slip * 100, days: days as never }, setStatus);
+      const r = await buyPrivately(acct!, need(), market!, { amount: amountIn, slippageBps: slip * 100, days: days as never }, setStatus);
       save((b) => ({ positions: [...b.positions, r.position] }));
       setAmount("");
       setStatus(`Bought ${amt(r.got, market!.decimals)} ${market!.symbol}, privately.`);
     });
   const sell = (pos: Position, shareBps: number) =>
     run(`Selling ${pos.market.symbol}`, async () => {
-      const r = await sellPrivately(acct!, SETUP!, pos, { shareBps, slippageBps: slip * 100 }, setStatus);
+      const r = await sellPrivately(acct!, need(), pos, { shareBps, slippageBps: slip * 100 }, setStatus);
       if (shareBps === 10_000) save((b) => ({ positions: b.positions.filter((x) => idOf(x) !== idOf(pos)) }));
       setStatus(`Sold for ${amt(r.got, pos.market.payDecimals)} ${pos.market.paySymbol}: it's in your private balance.`);
     });
@@ -215,7 +225,7 @@ export function TradePage() {
     });
   const extend = (pos: Position) =>
     run(`Keeping ${pos.market.symbol} private longer`, async () => {
-      const next = await rollOver(acct!, SETUP!, pos, { days: days as never }, setStatus);
+      const next = await rollOver(acct!, need(), pos, { days: days as never }, setStatus);
       save((b) => ({ positions: b.positions.map((x) => (idOf(x) === idOf(pos) ? next : x)) }));
       setStatus(`${pos.market.symbol} stays private until ${day(Number(next.seat.key.exitAfter))}.`);
     });
@@ -229,7 +239,7 @@ export function TradePage() {
           console.warn("timeout exit:", e);
         });
       }
-      await sellFromRescue(acct!, SETUP!, pos, {}, setStatus);
+      await sellFromRescue(acct!, need(), pos, {}, setStatus);
       save((b) => ({ positions: b.positions.filter((x) => idOf(x) !== idOf(pos)) }));
       setStatus("Sold: it's in your private balance.");
     });

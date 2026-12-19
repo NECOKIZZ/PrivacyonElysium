@@ -97,7 +97,11 @@ const json = (res: ServerResponse, status: number, body: unknown) => {
 async function handle(req: IncomingMessage, res: ServerResponse) {
   cors(req, res);
   if (req.method === "OPTIONS") return res.writeHead(204).end();
-  if (req.method === "GET" && req.url === "/health") return json(res, 200, HEALTH_DETAIL ? { ok: true, chainId: elysium.id, ...keeper.stats() } : { ok: true });
+  // tipTo: where trades tip this keeper (its seat wallet, public on chain anyway): the apps read it here
+  if (req.method === "GET" && req.url === "/health") {
+    const st = keeper.stats();
+    return json(res, 200, HEALTH_DETAIL ? { ok: true, chainId: elysium.id, tipTo: st.seats.address, ...st } : { ok: true, tipTo: st.seats.address });
+  }
   if (req.method !== "POST" || req.url !== "/gloam/relay") return json(res, 404, { error: "not found" });
   // a browser on another site gets no preflight-free way in: JSON only, from our sites only
   const origin = req.headers.origin;

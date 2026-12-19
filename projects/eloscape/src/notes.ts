@@ -39,6 +39,8 @@ type CoreInside = {
   ownSecret(nonce: bigint): bigint;
   freshOwn(asset: Address, amount: bigint): Promise<Made>;
   pendingOwn?: Map<string, unknown>;
+  /** The vault's tree as the SDK keeps it: brought up to date from the logs, all of it, like the SDK's own sync. */
+  tree?: { update(pub: PublicClient): Promise<unknown>; indexByCommitment: Map<string, number> };
   [PATCHED]?: true;
 };
 
@@ -80,12 +82,18 @@ function patch(core: GloamCore): void {
     // an empty note is never a balance (the SDK doesn't even keep it): nothing to rebuild
     if (amount === 0n) return random(asset, amount);
     const pub = core.config.publicClient as PublicClient;
+    // which commitments are in the vault: from the SDK's own copy of the tree (read whole from the logs), so the node
+    // is never asked about this account's commitments one by one; by asking only if this SDK has no such tree
+    const tree = c.tree && typeof c.tree.update === "function" && c.tree.indexByCommitment instanceof Map ? c.tree : null;
+    if (tree) await tree.update(pub);
+    const seen = async (k: Hex) =>
+      tree ? tree.indexByCommitment.has(k.toLowerCase()) : ((await pub.readContract({ address: core.config.pool, abi: SEEN, functionName: "commitmentSeen", args: [k] })) as boolean);
     for (let j = 0; ; j++) {
       const n = await derived(core, asset, amount, j);
       const k = h32(n.commitment);
       if (taken.has(k) || c.pendingOwn?.has(k)) continue;
       taken.add(k); // held before the read, so two notes made at once never get the same j
-      if (await pub.readContract({ address: core.config.pool, abi: SEEN, functionName: "commitmentSeen", args: [k] })) continue;
+      if (await seen(k)) continue;
       return n;
     }
   };
@@ -145,10 +153,13 @@ export async function recoverNotes(priv: NoteAccount, o: { logChunk?: bigint } =
     for (const { asset, amount, n } of count.values()) {
       if (amount === 0n) continue;
       const known = new Set([...core.ownNotes(asset), ...core.spentNoteList(asset)].map((x) => h32(BigInt(x.commitment))));
-      for (let j = 0; j < n + SLACK; j++) {
+      // past each note found, SLACK more are tried (notes made but never landed leave gaps between them)
+      for (let j = 0, end = n + SLACK; j < end; j++) {
         const m = await derived(core, asset, amount, j);
         const k = h32(m.commitment);
-        if (!inVault.has(k) || known.has(k)) continue;
+        if (!inVault.has(k)) continue;
+        if (j + 1 + SLACK > end) end = j + 1 + SLACK;
+        if (known.has(k)) continue;
         core.track({ commitment: m.commitment, asset, amount, secret: m.secret });
         here++;
       }

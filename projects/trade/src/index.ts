@@ -324,10 +324,17 @@ export interface TradeSetup {
   /** Every router of ours, newest first (TRADE_ROUTERS by default; `router` is always included). */
   routers?: Address[];
   /**
-   * The keeper's seat wallet, which sends the trades and is tipped what each costs it (it refuses less); `tip` is the
-   * least tip. Leave out only for a keeper that tips aren't paid to.
+   * The keeper's seat wallet, which sends the trades and is tipped what each costs it (it refuses any trade that
+   * doesn't tip it); `tip` is the least tip. Read it from the keeper itself (keeperTipTo), not from a setting.
    */
-  keeper?: { address: Address; tip?: bigint };
+  keeper: { address: Address; tip?: bigint };
+}
+
+/** Where trades tip this keeper: its own answer (GET /health → tipTo), so a changed keeper wallet is followed. */
+export async function keeperTipTo(keeperUrl: string): Promise<Address> {
+  const r = (await (await fetch(`${keeperUrl.replace(/\/+$/, "")}/health`)).json()) as { tipTo?: string };
+  if (!r.tipTo || !/^0x[0-9a-fA-F]{40}$/.test(r.tipTo)) throw new Error("The keeper didn't say where to tip it, so trading is off for now.");
+  return r.tipTo as Address;
 }
 
 /** Every router of ours this setup knows, newest first. */
@@ -348,7 +355,6 @@ const TIP_MARGIN_BPS = 15_000n;
  * setup's least tip. Measured on the real call (signed with a trial tip), as the keeper measures it.
  */
 async function tipFor(core: GloamCore, s: TradeSetup, seat: Seat, router: Address, o: Order): Promise<bigint> {
-  if (!s.keeper) return 0n;
   const pub = core.config.publicClient as PublicClient;
   const least = s.keeper.tip ?? 0n;
   const gp = await pub.getGasPrice();
@@ -399,6 +405,8 @@ export async function buyPrivately(
   const exclude = new Set<bigint>();
   const slip = slipOf(p.slippageBps);
   if (p.amount <= 0n) throw new Error("Nothing to buy with.");
+  // checked before any money moves: the keeper sends no trade that doesn't tip it
+  if (!s.keeper?.address || lc(s.keeper.address) === lc(zeroAddress)) throw new Error("No keeper to send the trade; trading is off for now.");
   // the price now, before anything is sent: the bound when the trader confirmed no quote; checked against the
   // confirmed quote before any money moves, and again just before the swap
   const now = await quote(pub, s.router, m, "buy", p.amount);
