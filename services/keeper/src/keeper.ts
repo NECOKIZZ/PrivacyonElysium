@@ -50,6 +50,8 @@ export interface KeeperOptions {
   /** The seat wallet keeps at least this (default 0.2 HYPE). */
   seatReserveWei?: bigint;
   apps: SeatApp[];
+  /** Our launchers (one-transaction launches, each tipping the keeper): sent from the seat wallet, under its rules. */
+  launchers?: Address[];
   /** Each part's hourly budget (default 1 HYPE each). */
   hourlySpendWei?: bigint;
   log?: (...a: unknown[]) => void;
@@ -60,7 +62,7 @@ export type Relay = (body: { to: Address; data: Hex }, ctx?: { sender?: string; 
 export function createKeeper(o: KeeperOptions) {
   const log = o.log ?? (() => {});
   if (o.relayWallet.account!.address.toLowerCase() === o.seatWallet.account!.address.toLowerCase()) throw new Error("the relay and seat wallets must be different keys (their nonces would collide)");
-  const seats = createSeatRelay({ publicClient: o.publicClient, walletClient: o.seatWallet, bids: SEAT_ESCROWS, apps: o.apps, hourlySpendWei: o.hourlySpendWei, reserveWei: o.seatReserveWei, log });
+  const seats = createSeatRelay({ publicClient: o.publicClient, walletClient: o.seatWallet, bids: SEAT_ESCROWS, launchers: o.launchers, apps: o.apps, hourlySpendWei: o.hourlySpendWei, reserveWei: o.seatReserveWei, log });
   const cloak = createGloamRelay({
     publicClient: o.publicClient,
     walletClient: o.relayWallet,

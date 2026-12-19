@@ -210,6 +210,17 @@ try {
   check((await bal(AU.token, b3.position.seat.account)) === 0n && u1 > u0 - 40_000_000n, `sold it all: ${formatUnits(s3.got, 6)} USDC, ${formatUnits(u1 - (u0 - 40_000_000n), 6)} of it back private`);
   check((await bal(USDC, b3.position.seat.account)) === 0n, "no USDC left in the seat");
 
+  // ── 6b. Send to an address of one's choice ──
+  console.log(`\n6b · Buy ${M.symbol} straight to an address Alice chose, then buy again and sell straight to another`);
+  const carol = privateKeyToAccount(generatePrivateKey()).address;
+  const dave = privateKeyToAccount(generatePrivateKey()).address;
+  const bt = await buyPrivately(A as never, setup, M, { amount: parseEther("0.3"), to: carol }, say);
+  check(bt.got > 0n && (await bal(M.token, carol)) === bt.got && (await bal(M.token, bt.position.seat.account)) === 0n, `the ${formatEther(bt.got)} ${M.symbol} went to Carol's address, none stayed in the seat`);
+  check((await pub.getBalance({ address: bt.position.seat.account })) === 0n, "the seat's change went back to the private balance");
+  const bs = await buyPrivately(A as never, setup, M, { amount: parseEther("0.3") }, say);
+  const ss = await sellPrivately(A as never, setup, bs.position, { to: dave }, say);
+  check(ss.got > 0n && (await pub.getBalance({ address: dave })) === ss.got && (await bal(M.token, bs.position.seat.account)) === 0n, `sold it all: ${formatEther(ss.got)} HYPE went straight to Dave's address`);
+
   // ── 7. The keeper's rules ──
   console.log("\n7 · What our keeper refuses");
   const b4 = await buyPrivately(A as never, setup, M, { amount: parseEther("0.5") }, say);

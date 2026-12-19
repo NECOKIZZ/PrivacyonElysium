@@ -201,7 +201,7 @@ try {
   const fakeSalt = toHex(crypto.getRandomValues(new Uint8Array(32)));
   const fakeBox = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "predictBox", args: [boxController(core, 0).address, stranger.account.address, fakeSalt] })) as Address;
   const fake = await montraLaunch(pub, { name: "Fake", symbol: "FAKE", choice: row.choice, devBuy: 0n, split: { creator: 10_000, holders: 0 } });
-  await wait(await stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "launch", args: [0n, fake.params(fakeBox), { controller: boxController(core, 0).address, destination: stranger.account.address }, fakeSalt], value: fake.value, gas: 3_000_000n }));
+  await wait(await stranger.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "launch", args: [0n, fake.params(fakeBox), { controller: boxController(core, 0).address, destination: stranger.account.address }, fakeSalt, zeroAddress], value: fake.value, gas: 3_000_000n }));
 
   // ── 4. Lost device ──
   log("4. Alice loses her device: a fresh unlock, nothing saved");

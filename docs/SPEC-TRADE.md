@@ -1,6 +1,6 @@
 # Private trading (spec)
 
-*Privacy on Elysium, 18 Dec 2026. One of two separate projects: this one trades tokens, `SPEC-LAUNCH.md` launches
+*Privacy on Elysium, 19 Dec 2026. One of two separate projects: this one trades tokens, `SPEC-LAUNCH.md` launches
 them. Neither imports the other, so either can break without breaking the other.*
 
 Part A is the technical spec. Part B explains it in plain words, with examples and scenarios. Part C is recovery, in
@@ -26,10 +26,11 @@ normal trading (token page, buy, sell, holdings with a "private until" date); th
 | Our keeper | `services/keeper` | Sends every private transaction (Part D). |
 
 **CloakTradeRouter**, in full:
-- `swap(Order)` with `Order = {route: Hop[], amountIn, minOut, deadline, nativeIn, nativeOut, wrapper, tipTo, tip}`
+- `swap(Order)` with `Order = {route: Hop[], amountIn, minOut, deadline, nativeIn, nativeOut, wrapper, tipTo, tip, to}`
   and `Hop = {PoolKey key, bool zeroForOne}`.
-- Everything goes back to `msg.sender`. There is no recipient argument, so a signed seat call can't be redirected
-  by whoever sends it.
+- What a trade brings goes to `to`, or to `msg.sender` when `to` is zero (the usual: it stays in the seat); native
+  change always goes back to `msg.sender`. The order is inside the seat's signed call, so whoever sends it can't
+  redirect it. `to` can't be the router or the PoolManager.
 - Native HYPE in or out. When a pool trades WHYPE (Ascend), it wraps on the way in and unwraps on the way out.
   Tokens in are pulled from the caller (approve first).
 - Checks: deadline, non-empty route, hops that join (each hop's input is the last one's output, and later hops must
@@ -37,7 +38,7 @@ normal trading (token page, buy, sell, holdings with a "private until" date); th
 - An optional tip in native HYPE to `tipTo` (the keeper): out of the native output on a sale, otherwise from
   `msg.value`.
 - Holds nothing between calls; refunds leftover native; refuses plain HYPE sent to it.
-- No owner, no upgrade, no storage. 4.8 KB.
+- No owner, no upgrade, no storage. 5.2 KB.
 
 ### A.3 Markets: which tokens, against what
 
@@ -90,21 +91,25 @@ goes home through that receive address, which the relay shields (`collectAsset`)
 
 ### A.5 The money path: vault → seat → vault
 
-**Buy** (`buyPrivately(acct, setup, market, {amount, slippageBps, days})`):
+**Buy** (`buyPrivately(acct, setup, market, {amount, slippageBps, days, to})`):
 1. *HYPE pair:* one private HYPE note of `amount` is unshielded straight to the new seat's address (the vault's proof
    names the address, so it can't be redirected). That note is the key note.
    *KNTQ/USDC pair:* a small HYPE key note (0.02 HYPE) opens the seat. Then a note of exactly `amount` of the pairing is
    unshielded to the same seat, and the seat approves the router.
 2. The seat calls `router.swap` (an `ownerCall` signed by the seat's key, sent by our keeper). The tokens land in the
    seat. That is the holding.
+3. *With `to`:* the tokens go straight to that address instead (a cold wallet, a fresh address), and the seat's change
+   goes home at once (`bringHome`). Nothing is held privately afterwards, so nothing is tracked.
 
-**Sell** (`sellPrivately(acct, setup, position, {shareBps, slippageBps})`):
+**Sell** (`sellPrivately(acct, setup, position, {shareBps, slippageBps, to})`):
 1. The seat approves the router once (max) and calls `router.swap` for `shareBps` of what it holds.
 2. `bringHome`:
    - a token pairing (KNTQ/USDC) goes from the seat to its receive address, which is shielded;
    - anything already waiting at that receive address is shielded too;
    - HYPE goes back by `finish`, last, because finish closes a seat that holds nothing else.
    A partial sale leaves the remaining tokens in the seat, which stays open.
+3. *With `to`:* what the sale brings goes straight to that address (a payment out) instead of back to the private
+   balance; the seat's change still goes home.
 
 **Roll-over** (`rollOver`): before the timeout, a new seat (0.02 HYPE key note) receives the tokens
 (`ownerCall` transfer), and the old seat's leftovers go home. The trader just sees a later "private until".
@@ -127,6 +132,7 @@ comes out of the output, and the bound allows for it.
 | That address (the seat) buying and selling through our router | No: a fresh address, sent by our keeper (shared by all users) |
 | The seat's tokens going to its receive address, or HYPE back into the vault | No: receive addresses and new notes belong to the private account, not the wallet |
 | The seat's lifetime ("private until") | Visible in its key, unlinked |
+| A buy's tokens or a sale's proceeds sent to a `to` the trader named | Whatever that address is: the trader's choice, public. The app warns against naming the wallet the private balance came from. |
 
 What is visible: that *some* private user holds *this much* of a token in *this* seat, and when they trade it.
 Two holdings of the same person are separate seats with nothing on chain joining them.
@@ -211,6 +217,10 @@ pays and receives plain HYPE. A USDC-paired Ascend token is bought with private 
   Trade's contracts").
 - **The safe is full for USDC.** The USDC from a sale waits in that locker's deposit slot, and the next sweep moves it
   in.
+- **Alice wants the tokens somewhere else** (her cold wallet, a fresh address for a friend). She names it: the buy
+  sends them straight there, and the locker's change goes back into the safe. Or she sells and names where the
+  money goes: it's paid there directly instead of coming back into the safe. Whatever she names is public from then
+  on, so it shouldn't be the wallet she shields from.
 - **The price moves while Alice is deciding, or someone pushes it.** The price she confirmed is the reference: if the
   trade would fill more than 3% worse than what she saw, it refuses rather than filling badly.
 
@@ -240,6 +250,8 @@ note that opened the seat:
 - `npm run test:lost-device` (19 checks). After launches and trades, the device is wiped. The new device finds 3
   holdings (EQTR, LHYP, LKNQ with its sale cut off), finishes the cut-off sale (+39 KNTQ, exactly what was stranded),
   sells the other two, and nothing is left open.
+- `npm run test:trade` (section 6b): a buy sent straight to an address Alice chose (none stays in the seat, its change
+  goes home), and a sale paid straight to another.
 - `npm run test:trade` (sections 4 and 8). A new device finds a half-sold holding from the chain alone and rolls it
   over. A holding left past its timeout ends at the rescue address, and a new device derives the same rescue key and
   sells from there back into the private balance.

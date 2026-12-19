@@ -24,6 +24,7 @@
     "build:launch": "node scripts/build-launch.mjs",
     "test:launch": "NODE_USE_ENV_PROXY=1 tsx test/launcher-v2.fork.ts",
     "test:launch:client": "NODE_USE_ENV_PROXY=1 tsx test/launch-client.fork.ts",
+    "test:launch:note": "NODE_USE_ENV_PROXY=1 tsx test/launch-note.fork.ts",
     "test:keeper-http": "tsx test/keeper-http.check.ts",
     "test:trade": "NODE_USE_ENV_PROXY=1 tsx test/trade.fork.ts",
     "test:trade:recovery": "NODE_USE_ENV_PROXY=1 tsx test/trade-recovery.fork.ts",

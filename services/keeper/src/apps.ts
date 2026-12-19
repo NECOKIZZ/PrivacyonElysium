@@ -8,7 +8,7 @@ import type { SeatApp } from "./seats.js";
 
 /** CloakTradeRouter's one entry point: a trade, which tips `tipTo` (the keeper) `tip`. */
 const ROUTER = parseAbi([
-  "function swap((((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, bool zeroForOne)[] route, uint256 amountIn, uint256 minOut, uint256 deadline, bool nativeIn, bool nativeOut, address wrapper, address tipTo, uint256 tip) o) payable returns (uint256)",
+  "function swap((((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, bool zeroForOne)[] route, uint256 amountIn, uint256 minOut, uint256 deadline, bool nativeIn, bool nativeOut, address wrapper, address tipTo, uint256 tip, address to) o) payable returns (uint256)",
 ]);
 
 /** The tip a trade pays and to whom, or null when it isn't a trade (refused: a router seat only trades). */

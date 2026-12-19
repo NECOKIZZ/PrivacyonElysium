@@ -191,10 +191,12 @@ export interface Order {
   wrapper: Address;
   tipTo: Address;
   tip: bigint;
+  /** Who gets what the trade brings (zero: the seat that sends it). */
+  to: Address;
 }
 
 /** The router order for a buy (the pairing in, the token out) or a sale (the token in, the pairing out). */
-export function orderFor(m: Market, side: "buy" | "sell", amountIn: bigint, o: { minOut?: bigint; deadline?: bigint; tip?: bigint; tipTo?: Address } = {}): Order {
+export function orderFor(m: Market, side: "buy" | "sell", amountIn: bigint, o: { minOut?: bigint; deadline?: bigint; tip?: bigint; tipTo?: Address; to?: Address } = {}): Order {
   const hype = isHype(m.pay);
   if (o.tip && (!o.tipTo || lc(o.tipTo) === lc(zeroAddress))) throw new Error("A tip needs someone to go to.");
   if (!(side === "buy" ? m.buy : m.sell).length) throw new Error(`${m.symbol || "This token"} can't be traded right now: its market couldn't be read.`);
@@ -208,7 +210,18 @@ export function orderFor(m: Market, side: "buy" | "sell", amountIn: bigint, o: {
     wrapper: m.wrapper,
     tipTo: o.tip ? (o.tipTo ?? zeroAddress) : zeroAddress,
     tip: o.tip ?? 0n,
+    to: o.to ?? zeroAddress,
   };
+}
+
+/**
+ * An address a trade's output may be sent to instead of the seat: never zero, the router or a seat's own contracts.
+ * Undefined means "keep it in the seat" (the usual: it stays private).
+ */
+function sendToOf(to: Address | undefined, router: Address): Address | undefined {
+  if (!to) return undefined;
+  if (lc(to) === lc(zeroAddress) || lc(to) === lc(router)) throw new Error("That address can't receive a trade.");
+  return to;
 }
 
 /** The call for the router: the native HYPE it takes (the input when native, plus the tip unless the output pays it). */
@@ -390,12 +403,14 @@ const payBalance = (pub: PublicClient, pay: Address, who: Address) => (isHype(pa
  * Buy privately: `amount` of the private pairing (HYPE, KNTQ or USDC) goes into a new seat, which buys the token.
  * `amount` is what leaves the private balance; Gloam's exit fee and the keeper's tip come out of it (a token pair's
  * seat also takes its small HYPE key note).
+ * With `to`, the tokens go straight to that address instead (public from there on: a cold wallet, a fresh address),
+ * and the seat's leftovers go back to the private balance; the position is then not tracked here.
  */
 export async function buyPrivately(
   acct: TradeAccount,
   s: TradeSetup,
   m: Market,
-  p: { amount: bigint; slippageBps?: number; days?: SeatDays; quoted?: Quoted },
+  p: { amount: bigint; slippageBps?: number; days?: SeatDays; quoted?: Quoted; to?: Address },
   onStatus: Status = () => {},
 ): Promise<{ position: Position; got: bigint; txs: Hex[] }> {
   const core = coreOf(acct);
@@ -405,6 +420,7 @@ export async function buyPrivately(
   const exclude = new Set<bigint>();
   const slip = slipOf(p.slippageBps);
   if (p.amount <= 0n) throw new Error("Nothing to buy with.");
+  const to = sendToOf(p.to, s.router);
   // checked before any money moves: the keeper sends no trade that doesn't tip it
   if (!s.keeper?.address || lc(s.keeper.address) === lc(zeroAddress)) throw new Error("No keeper to send the trade; trading is off for now.");
   // the price now, before anything is sent: the bound when the trader confirmed no quote; checked against the
@@ -446,11 +462,15 @@ export async function buyPrivately(
     if (seat.arrived <= tip) throw new Error("Too little to cover the keeper's tip.");
     amountIn = seat.arrived - tip;
   }
-  const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline });
+  const o = orderFor(m, "buy", amountIn, { tip, tipTo: s.keeper?.address, deadline, to });
   const expect = await simulateOrder(pub, s.router, o, seat.account);
   const call = swapCall({ ...o, minOut: minOutFor(expect, amountIn, slip, quoted) });
+  const holder = to ?? seat.account;
+  const had = await tokenBalance(pub, m.token, holder);
   txs.push(await seatCall(core, seat, { target: s.router, value: call.value, data: call.data }));
-  const got = await tokenBalance(pub, m.token, seat.account);
+  const got = (await tokenBalance(pub, m.token, holder)) - had;
+  // sent elsewhere: nothing stays in the seat but change, which goes home
+  if (to) txs.push(...(await bringHome(acct, { seat, market: m }, onStatus)));
   return { position: { seat, market: m }, got, txs };
 }
 
@@ -464,13 +484,14 @@ export async function positionView(pub: PublicClient, pos: Position): Promise<{ 
 
 /**
  * Sell privately: `shareBps` of the holding (10,000 for all) is sold from its seat, and what it brings goes back to
- * the private balance (bringHome). A partial sale leaves the rest in the seat.
+ * the private balance (bringHome), or with `to`, straight to that address (a payment out, public from there on).
+ * A partial sale leaves the rest in the seat.
  */
 export async function sellPrivately(
   acct: TradeAccount,
   s: TradeSetup,
   pos: Position,
-  p: { shareBps?: number; slippageBps?: number; quoted?: Quoted } = {},
+  p: { shareBps?: number; slippageBps?: number; quoted?: Quoted; to?: Address } = {},
   onStatus: Status = () => {},
 ): Promise<{ sold: bigint; got: bigint; txs: Hex[] }> {
   const core = coreOf(acct);
@@ -483,6 +504,7 @@ export async function sellPrivately(
   const sold = (held * BigInt(share)) / 10_000n;
   if (sold === 0n) throw new Error("Nothing to sell.");
   const router = seatRouter(s, seat);
+  const to = sendToOf(p.to, router);
   // the price now, before anything is sent (the approval below names the token): the bound without a confirmed quote
   const now = await quoteHops(pub, m.sell, sold);
   const quoted = p.quoted ?? { amountIn: sold, out: now };
@@ -495,12 +517,13 @@ export async function sellPrivately(
   const tip = await tipFor(core, s, seat, router, orderFor(m, "sell", sold, { deadline }));
   if (!isHype(m.pay) && tip > 0n && (await pub.getBalance({ address: seat.account })) < tip)
     throw new Error("This holding's seat is out of HYPE for the keeper. Roll it over (a new seat brings new HYPE), then sell.");
-  const o = orderFor(m, "sell", sold, { tip, tipTo: s.keeper?.address, deadline });
+  const o = orderFor(m, "sell", sold, { tip, tipTo: s.keeper?.address, deadline, to });
   const expect = await simulateOrder(pub, router, o, seat.account);
   const call = swapCall({ ...o, minOut: minOutFor(expect, sold, slip, quoted, isHype(m.pay) ? tip : 0n) });
-  const before = await payBalance(pub, m.pay, seat.account);
+  const holder = to ?? seat.account;
+  const before = await payBalance(pub, m.pay, holder);
   txs.push(await seatCall(core, seat, { target: router, value: call.value, data: call.data }));
-  const got = (await payBalance(pub, m.pay, seat.account)) - before;
+  const got = (await payBalance(pub, m.pay, holder)) - before;
   onStatus("Returning it to your private balance");
   txs.push(...(await bringHome(acct, pos, onStatus)));
   return { sold, got, txs };

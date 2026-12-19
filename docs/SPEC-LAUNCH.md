@@ -1,6 +1,6 @@
 # Private launching (spec)
 
-*Privacy on Elysium, 18 Dec 2026. One of two separate projects: this one launches tokens, `SPEC-TRADE.md` trades
+*Privacy on Elysium, 19 Dec 2026. One of two separate projects: this one launches tokens, `SPEC-TRADE.md` trades
 them. Neither imports the other, so either can break without breaking the other.*
 
 Part A is the technical spec: what was built, how, with which contracts and rules. Part B explains the same thing in
@@ -29,6 +29,7 @@ creator, not where the fees go.
 | CloakLauncher | `projects/launch/contracts/CloakLauncher.sol` | The one launcher. It makes the fee box and hands the launch to the launchpad's adapter. Keeps the list of adapters. |
 | Pad adapters | `projects/launch/contracts/pads/{MontraPad,AscendPad,KalosPad}.sol` | One small contract per launchpad: how to launch there with the box as fee recipient, and how the box pulls its fees. |
 | CloakLaunchBox | `projects/launch/contracts/CloakLaunchBox.sol` | One per launch (a minimal clone). Takes the creator fees and can only forward them to the creator's receive address. Permanent, ownerless. |
+| CloakNoteEscrow | `projects/launch/contracts/CloakNoteEscrow.sol` | A one-launch drop-off point for the one-transaction launch (A.6b): the vault pays a note into it, and only the launcher opens it, once. |
 | Build | `npm run build:launch` | solc 0.8.28, into `projects/launch/src/contracts.json`. |
 
 None is deployed on mainnet yet (`LAUNCHERS` is empty): an independent review of the new launcher comes first.
@@ -91,7 +92,19 @@ The private account's seed (`core.keys.noteSeed`) gives, for the creator's k-th 
 `nextLaunchIndex` finds the first unused k: after every launch recovery finds, and after every launch address that
 holds money or has sent anything (a failed launch's money is never mixed with a new one).
 
-### A.6 Launching: `launchPrivate`
+### A.6 Launching
+
+There are two ways, making the same launch (same launcher, pads, box and recovery):
+
+- **One transaction through our keeper** (`launchFromNote`, A.6b): the default once our keeper is live.
+- **Two steps** (`launchPrivate`, below): a cash-out to the launch address, which then sends the launch. It needs only
+  what Cloak's relay already sends, so it works even without our keeper.
+
+Either way the creator may name **`buyTo`**: an address of their choice that gets the first buy's tokens instead of
+the launch address (a cold wallet, a locker, a fresh address). It is public from there on, so the app warns against
+naming the wallet the private balance came from.
+
+#### Two steps: `launchPrivate`
 
 1. **Choose.** A launchpad module builds the `PadLaunch`: `montraLaunch(pub, input)`, `ascendLaunch(input)`,
    `kalosLaunch(pub, input)`. Each checks the launchpad's own rules (Montra's live opening, Kalos's market-cap bounds
@@ -116,6 +129,43 @@ or make their launch fail by copying it.
 
 Measured on a fork: about 1.2M gas on Montra, 5.5M on Ascend, 2.0M on Kalos.
 
+### A.6b One transaction: `launchFromNote`
+
+The pattern of Gloam's launcher, on our launcher and sent by our keeper (Cloak's relay doesn't send launcher calls):
+
+1. **Cost.** `noteLaunchCost` = the HYPE the launch sends + gas for 2 claims (as above) + **the keeper's tip** (its gas
+   at 1.5 times today's price: the launch, the note's spend, and writing the proofs to Gloam's proof stage in parts),
+   plus Gloam's exit fee on the note.
+2. **Prove.** One private HYPE note of exactly that amount, a **refund note** made in advance (the note less the
+   vault's highest possible exit fee), a **one-time exit key** from the seed and the note (`exitKeyFor`), and a
+   deadline (30 minutes). The note's unshield proof names a **one-time escrow**: an address CREATE2 derives from the
+   note, the launch (pad, params, box, salt, where everything goes, the tip), the refund note, the exit key and the
+   deadline. Changing anything names another escrow, and the vault refuses the proof.
+3. **Sign.** The box's controller signs the escrow (`controllerDigest`), so nobody can launch under someone else's
+   controller with a note of their own.
+4. **Send.** Our keeper sends `launchFromNote` (in parts: two proofs are about 215 KB, one transaction takes
+   85,000 bytes). In one transaction the vault pays the escrow, the launcher opens it, pays the keeper its tip, and
+   launches as `launchPrivate` would for the k-th launch address: the same box address, the first buy to `buyTo` or
+   the launch address, and every HYPE left over to the launch address for its claims.
+5. **If the note was taken out alone** (anyone who sees the proof can send the unshield by itself): the money waits in
+   the escrow, which only the launcher opens. The keeper's same call then puts it back into the vault as the refund
+   note (no tip, no launch), and the app throws `LaunchRefunded`. If even that can't land (the vault's deposit limit
+   is full), `noteLaunchExit` has the exit key sign the money out to an address of the creator's choice.
+
+**A k launches once, whichever way.** The box comes from k's controller and launch address, so a second attempt for
+the same k (a retry, or the other way) fails before its note leaves the vault. `launchFromNote` also returns a launch
+that already landed, like `launchPrivate`.
+
+**The keeper's rule.** It sends a `launchFromNote` only when the call tips its own address at least what the call
+costs in full (every part write and the call, estimated at the price when it sends, checked again just before), and
+passes a simulation (a made-up proof or a copied call with another signature fails there, free). The refund path
+pays no tip; it is sent under the caller's share of the keeper's hour. Launches are capped at 3 per note a day.
+
+**Measured on a fork** (`npm run test:launch:note`): the call itself is the launch plus about 8.9M gas (10.0M in all on
+Montra, 14.4M on Ascend, well under a transaction's 32M); the part writes about 27.5M. At today's mainnet gas price
+(0.5 gwei) that's about 0.02 HYPE of keeper gas per launch, which the tip pays. The two-step way costs the creator
+nothing for the cash-out's gas (Cloak's relay pays it), so it stays as the cheaper fallback.
+
 ### A.7 Creator fees: `claimFees`
 
 - **HYPE fees** (Montra or Kalos HYPE pairings, Ascend WHYPE). The controller signs `claimWithRefund(refund,
@@ -139,19 +189,21 @@ Measured on a fork: about 1.2M gas on Montra, 5.5M on Ascend, 2.0M on Kalos.
 
 ### A.8 The first buy's tokens, and leftover gas
 
-The first buy's tokens stay at the launch address (`devBalance`); selling them is trading's job. `reclaimLaunchAddress`
+The first buy's tokens stay at the launch address (`devBalance`), or at `buyTo` when the creator named one; selling
+them is trading's job. `reclaimLaunchAddress`
 sends a launch address's spare HYPE to the launch's receive address in one plain transfer, and the relay shields it.
 
 ### A.9 What anyone can see
 
 | Seen on chain | Links to the creator's wallet? |
 |---|---|
-| A vault cash out to a fresh address | No: the vault's proof hides which note paid |
+| A vault cash out to a fresh address (two steps), or our keeper's one-transaction launch | No: the vault's proof hides which note paid |
 | That address launching through the launcher | No: the address is new and derived from the private seed |
 | The launchpad's creator field | The launchpad's adapter, the same for every private launch there |
 | Fees going to a fee box, then to a receive address, then into the vault | No: the receive address belongs to the private account, not the wallet |
 | The receive address's index | A hash: it doesn't count launches |
 | The first buy at the launch address | Visible as a holder, unlinked |
+| The first buy at a `buyTo` the creator named | Whatever that address is: the creator's choice, public |
 
 ---
 
@@ -210,7 +262,18 @@ would be.
 - **Kalos.** Alice picks a starting market cap within Kalos's limits (15 to 1,500 HYPE today) and a fee tier. It works
   like Montra.
 
-### B.5 Scenarios
+### B.5 One transaction, and choosing where the first buy goes
+
+With our keeper, Alice's launch is one transaction. Her one private note goes into a one-time locker that only the
+launcher can open, and only for exactly the launch she signed: the launch, the keeper's pay for sending it, and her
+launch address's gas money, all at once. Her launch address never sits holding HYPE before the launch. It costs her a
+small tip to our keeper (about 0.03 HYPE at today's gas price) instead of nothing, because Cloak's relay pays the
+two-step cash-out's gas but doesn't send launches.
+
+Alice can also say where the first buy goes: her launch address (the default), or an address she picks. That address
+is public from then on, so she shouldn't pick the wallet she shields from.
+
+### B.6 Scenarios
 
 - **The launch fails half way.** The HYPE is sitting at the launch address. Tapping "Launch" again uses that same
   address and money; nothing is paid twice. Or "Bring it back" returns it to the private balance.
@@ -219,7 +282,11 @@ would be.
 - **The phone dies right after fees come home** (before the app could post the note's sealed memo). Nothing is lost:
   the new phone rebuilds that note from the chain (C.1).
 - **Someone copies Alice's launch transaction** and sends it first. Their copy gets a different box, so it fails, and
-  Alice's own launch goes through.
+  Alice's own launch goes through. With the one-transaction launch, a copy changed in any way is refused by the vault,
+  and an unchanged copy just sends Alice's own launch.
+- **Someone takes Alice's note out of the safe by itself** (they saw her proof). The money waits in her one-time
+  locker. Our keeper's call then puts it back into her private balance instead of launching, and she can launch
+  again. If even that can't happen, her one-time exit key takes it out to an address she picks.
 - **Someone fakes a launch "for" Alice** (using her box signer's public address). Her app only believes launches sent
   by her own launch addresses, so it ignores the fake.
 - **Someone calls Alice's fee box "claim"** for her. Fine: the box can only pay Alice's address. They paid the gas,
@@ -260,6 +327,12 @@ Kalos's fees, repoints the Montra box and claims again, and brings a launch addr
 a retry of a landed launch pays nothing; a second pad named "Kalos" listed before ours is never used; and a HYPE fee
 claim whose memo was dropped is rebuilt by a new device from the chain alone.
 
+One-transaction launches are found the same way: their `Launched` event names the k-th launch address as the sender
+(`npm run test:launch:note` also checks: Montra with the first buy sent to an address of Alice's choice, Ascend, a
+two-step launch with `buyTo`, a k never launching twice, the keeper refusing untipped, under-tipped, re-signed,
+redirected and replayed launches with no note moving, a note taken out alone coming back as the refund note, another
+taken out by its exit key, and a new device finding every launch).
+
 ### C.2 In plain words
 
 Your private account is like a master key. Every launch's pieces (the prepaid launch address, the fee box's signer,
@@ -280,10 +353,7 @@ data is fine.
 - On Ascend, a claim sent with the gas a wallet estimates can succeed and bring nothing, because Ascend swallows the
   out-of-gas failure inside its own code. No fees are lost. Our app sizes the gas by simulation (`claimGasOf`); other
   callers should do the same.
-- The web launch screen on the new client: pick a launchpad, then its pairings and options.
 - Retire the old Montra-only launcher code in `projects/montra` once the new one is live.
-- **Maybe: a one-transaction launch through our own keeper** (Gloam's pattern, already built once in the first Montra
-  launcher's escrow path). The keeper would send the launch itself: the note leaves the vault to a one-time escrow
-  bound to every field of the launch, with a refund note and an exit key, so the launch address never holds HYPE in
-  the open between two steps. To work out first: staging the post-quantum proof (too big for one transaction), and how
-  the keeper is paid back for the gas (a tip out of the note).
+- The web launch screen on the new client: pick a launchpad, then its pairings and options; launch through the keeper by default (two steps when it's down), and an
+  optional "send the first buy to" field with a warning against the shielding wallet.
+- Deploy the keeper with the launcher's address (`LAUNCHERS`, until it's in `DEPLOYMENTS`).

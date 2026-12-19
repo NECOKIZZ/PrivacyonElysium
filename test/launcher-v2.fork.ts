@@ -112,7 +112,7 @@ try {
 
   // ── 1. Deployment: the launcher, then Montra and Ascend listed at once (before the first launch) ──
   console.log("\n1. Deploying the launcher with Montra and Ascend");
-  const launcher = await deploy("CloakLauncher", [admin.account.address]);
+  const launcher = await deploy("CloakLauncher", [admin.account.address, PRIVACY.gloamVault]);
   const L = { address: launcher, abi: C.CloakLauncher.abi } as const;
   const montraPad = await deploy("MontraPad", [launcher, MONTRA_REGISTRY]);
   const ascendPad = await deploy("AscendPad", [launcher, ASCEND.factory, ASCEND.launchpad, ASCEND.whype, USDC]);
@@ -122,7 +122,7 @@ try {
   check((await count()) === 2n, "Montra (0) and Ascend (1) are listed at once, before any launch");
   check(await reverts(stranger.writeContract({ ...L, functionName: "queuePad", args: [kalosPad] })), "only the admin can queue a launchpad");
   // nobody can launch before the admin opens the launcher, so nobody can push a pad of the setup into the queue
-  check(await reverts(stranger.writeContract({ ...L, functionName: "launch", args: [0n, "0x", { controller: stranger.account.address, destination: stranger.account.address }, toHex(1n, { size: 32 })], gas: 3_000_000n } as never)), "no launch before the launcher is opened");
+  check(await reverts(stranger.writeContract({ ...L, functionName: "launch", args: [0n, "0x", { controller: stranger.account.address, destination: stranger.account.address }, toHex(1n, { size: 32 }), zeroAddress], gas: 3_000_000n } as never)), "no launch before the launcher is opened");
   check(await reverts(stranger.writeContract({ ...L, functionName: "open" })), "only the admin opens it");
   await wait(await admin.writeContract({ ...L, functionName: "open" }));
   check((await pub.readContract({ ...L, functionName: "opened" })) === true, "the admin opens it once both pads are listed");
@@ -132,7 +132,7 @@ try {
 
   type Done = { token: Address; poolId: Hex; box: Address; sender: Address; controller: Address; padId: bigint; tx: Hex };
   async function launch(c: Creator, padId: number, params: Hex, value: bigint, salt: Hex = toHex(crypto.getRandomValues(new Uint8Array(32))), from: Wallet = c.dev): Promise<Done> {
-    const tx = await from.writeContract({ ...L, functionName: "launch", args: [BigInt(padId), params, { controller: c.controller.address, destination: c.destination }, salt], value, gas: 12_000_000n } as never);
+    const tx = await from.writeContract({ ...L, functionName: "launch", args: [BigInt(padId), params, { controller: c.controller.address, destination: c.destination }, salt, zeroAddress], value, gas: 12_000_000n } as never);
     const rc = await wait(tx);
     note(`launch gas ${rc.gasUsed}`);
     for (const l of rc.logs) {

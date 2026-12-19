@@ -2,9 +2,11 @@
  * Private launches on any launchpad Cloak's launcher lists (Montra and Ascend from the start; Kalos added through
  * the launcher's public 48-hour queue; more later), paid from the private balance in Gloam's vault.
  *
- *  - Each launch has its own address (devAccount(core, k)), made from the private account's seed: a cash out from
- *    the vault funds it, it sends the launch, keeps the first buy's tokens, and sends the claims. Nothing names the
- *    creator's wallet.
+ *  - Each launch has its own address (devAccount(core, k)), made from the private account's seed. Two ways to launch:
+ *    launchFromNote, one transaction our keeper sends, paid by one private note through a one-time escrow (the
+ *    launch address then gets the gas for its claims); or launchPrivate, a cash out to the launch address, which sends
+ *    the launch itself (it needs only what Cloak's relay sends). The launch address keeps the first buy's tokens,
+ *    unless `buyTo` names another address, and sends the claims. Nothing names the creator's wallet.
  *  - The creator fees go to a permanent fee box (CloakLaunchBox) that can only pay a receive address of the private
  *    account, which shields what arrives. Its controller key comes from the seed too.
  *  - Everything is found again from the seed alone (recoverLaunches): the launcher's Launched events are filtered by
@@ -26,7 +28,7 @@ import {
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { GloamCore } from "@cloakely/sdk";
 import {
-  DEPLOYMENTS, HYPE, collectAsset, deriveNotes, exitFeeBps, grossFor, vaultTakes, type LauncherDeployment, type LaunchpadName, type NoteAccount, type Status,
+  DEPLOYMENTS, HYPE, PRIVACY, collectAsset, deriveNotes, exitFeeBps, grossFor, vaultTakes, type LauncherDeployment, type LaunchpadName, type NoteAccount, type Status,
 } from "@privacy-for-elysium/eloscape";
 import build from "./contracts.json";
 import type { PadLaunch, PadName } from "./types.js";
@@ -164,6 +166,7 @@ export async function deployLauncher(
   pub: PublicClient,
   admin: Address,
   pads: { name: "MontraPad" | "AscendPad" | "KalosPad"; args: (launcher: Address) => unknown[] }[],
+  vault: Address = PRIVACY.gloamVault,
 ): Promise<LauncherDeployment> {
   const send = async (hash: Hex) => {
     const rc = await pub.waitForTransactionReceipt({ hash });
@@ -177,7 +180,7 @@ export async function deployLauncher(
   };
   const call = (functionName: string, args: unknown[] = []) =>
     wallet.writeContract({ address: launcher, abi: LAUNCHER_ABI, functionName, args, account: wallet.account!, chain: pub.chain } as never).then(send);
-  const launcher = await dep("CloakLauncher", [wallet.account!.address]);
+  const launcher = await dep("CloakLauncher", [wallet.account!.address, vault]);
   const out: LauncherDeployment = { address: launcher, pads: {} };
   for (const p of pads) {
     const pad = await dep(p.name, p.args(launcher));
@@ -252,12 +255,21 @@ export async function findLaunch(pub: PublicClient, core: GloamCore, launcher: L
 }
 
 /**
- * Launch privately: cash out the cost to the k-th launch address (skipped when an earlier try already funded it),
- * which calls the launcher. Safe to retry with the same k after any failure: a launch that already landed is
+ * Launch privately in two steps: cash out the cost to the k-th launch address (skipped when an earlier try already
+ * funded it), which calls the launcher. Works with Cloak's relay as it is (it only cashes out); launchFromNote does
+ * the same in one transaction through our own keeper. `buyTo` takes the first buy instead of the launch address. Safe to retry with the same k after any failure: a launch that already landed is
  * returned as it is (nothing is paid again), a send still pending is waited for, and if the launch failed its HYPE
  * waits at the launch address for the retry (or reclaimLaunchAddress).
  */
-export async function launchPrivate(core: GloamCore, acct: LaunchAccount, launcher: LauncherDeployment, l: PadLaunch, k: number, onStatus: Status = () => {}): Promise<PrivateLaunch> {
+export async function launchPrivate(
+  core: GloamCore,
+  acct: LaunchAccount,
+  launcher: LauncherDeployment,
+  l: PadLaunch,
+  k: number,
+  onStatus: Status = () => {},
+  o: { buyTo?: Address } = {},
+): Promise<PrivateLaunch> {
   deriveNotes(acct);
   const pub = core.config.publicClient as PublicClient;
   const op = devAccount(core, k);
@@ -272,7 +284,7 @@ export async function launchPrivate(core: GloamCore, acct: LaunchAccount, launch
   const salt = launchSalt(core, k);
   const box = (await pub.readContract({ address: launcher.address, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller, op.address, salt] })) as Address;
   if ((await pub.getCode({ address: box }))?.length) throw new Error("This launch index was already used; use the next one (nextLaunchIndex).");
-  const args = [BigInt(padId), l.params(box), { controller, destination }, salt] as const;
+  const args = [BigInt(padId), l.params(box), { controller, destination }, salt, buyToOf(o.buyTo, [op.address])] as const;
   const cost = await launchCost(pub, l);
 
   await fundFromPrivate(core, op.address, cost.cashOut, onStatus);
@@ -284,6 +296,171 @@ export async function launchPrivate(core: GloamCore, acct: LaunchAccount, launch
   const found = await findLaunch(pub, core, launcher, k, rc.blockNumber);
   if (!found.length) throw new Error("The launch didn't go through.");
   return found[0];
+}
+
+/**
+ * Where a first buy may go: `buyTo` if given (never the zero address or one of the launch's own contracts), else the
+ * launch address (zero, which the launcher reads as "the launch address").
+ */
+function buyToOf(buyTo: Address | undefined, own: Address[]): Address {
+  if (!buyTo) return zeroAddress;
+  if (buyTo.toLowerCase() === zeroAddress) throw new Error("The first buy can't go to the zero address.");
+  return own.some((a) => a.toLowerCase() === buyTo.toLowerCase()) ? zeroAddress : buyTo;
+}
+
+// ── one transaction, through our keeper ────────────────────────────────────────────────────────────────────────
+
+/** How long a note launch can wait to land after it's proved. */
+export const NOTE_LAUNCH_LIFE = 1_800n;
+/** The vault's highest possible exit fee: the refund note is made for what is sure to have arrived. */
+const MAX_EXIT_FEE_BPS = 100n;
+/**
+ * Gas our keeper pays for a note launch on top of the launch itself: the note's spend in the vault (a post-quantum
+ * proof check) and writing the proofs to Gloam's proof stage in parts first (a call carrying two proofs is about
+ * 215 KB; one transaction takes 85,000 bytes). Measured on a mainnet fork (test/launch-note.fork.ts): the call
+ * itself is the launch plus about 8.9M (10.0M in all on Montra, 14.4M on Ascend), the part writes about 27.5M.
+ */
+export const NOTE_SPEND_GAS = 10_000_000n;
+export const STAGE_GAS = 30_000_000n;
+/** The keeper's tip is its gas at 1.5 times today's price (it checks the real cost, at the price when it sends). */
+const TIP_MARGIN_BPS = 15_000n;
+
+/**
+ * What a note launch costs: the HYPE it sends, the gas the launch address keeps for its claims, the keeper's tip
+ * (the gas it pays, at 1.5 times today's price), and the note that pays all three.
+ */
+export async function noteLaunchCost(pub: PublicClient, l: PadLaunch): Promise<{ value: bigint; gas: bigint; tip: bigint; note: bigint }> {
+  const [gp, feeBps] = await Promise.all([pub.getGasPrice(), exitFeeBps(pub)]);
+  const gas = gp * GAS_HEADROOM * CLAIM_GAS_LIMIT * CLAIMS_KEPT;
+  const tip = (gp * (l.gas + NOTE_SPEND_GAS + STAGE_GAS) * TIP_MARGIN_BPS) / 10_000n;
+  return { value: l.value, gas, tip, note: grossFor(l.value + gas + tip, feeBps) };
+}
+
+/** A note launch didn't happen: its note was taken out alone, and went back into the private balance as the refund note. */
+export class LaunchRefunded extends Error {
+  constructor(readonly tx: Hex) {
+    super("The launch didn't go through: your HYPE went back into your private balance.");
+  }
+}
+
+const ESCROW_KEY = [{
+  type: "tuple",
+  components: [
+    { name: "nullifier", type: "bytes32" }, { name: "amount", type: "uint256" }, { name: "actionHash", type: "bytes32" },
+    { name: "refundCommitment", type: "bytes32" }, { name: "refundAmount", type: "uint256" }, { name: "exitKey", type: "address" },
+    { name: "deadline", type: "uint256" },
+  ],
+}] as const;
+
+export interface NoteEscrowKey {
+  nullifier: Hex;
+  amount: bigint;
+  actionHash: Hex;
+  refundCommitment: Hex;
+  refundAmount: bigint;
+  exitKey: Address;
+  deadline: bigint;
+}
+
+/**
+ * Launch privately in one transaction: one private HYPE note pays the launch, the keeper's tip and the launch
+ * address's gas for its claims, straight from the vault through a one-time escrow (CloakLauncher.launchFromNote).
+ * Sent by our keeper (`send`, the account's relay by default: Cloak's relay doesn't serve the launcher), whose
+ * address `tipTo` gets the tip. The launch address never holds HYPE before the launch; afterwards it holds the gas
+ * for its claims, and the first buy unless `buyTo` takes it.
+ *
+ * Safe to retry with the same k: a launch that landed is returned as it is, and k's fee box can only be made once
+ * (the same box as launchPrivate's), so a second try can't launch twice: it fails before its note leaves the vault.
+ * If the note was taken out alone (anyone can send a proof they saw), the keeper's same call puts it back into the
+ * private balance as the refund note made beforehand, and this throws LaunchRefunded.
+ */
+export async function launchFromNote(
+  core: GloamCore,
+  acct: LaunchAccount,
+  launcher: LauncherDeployment,
+  l: PadLaunch,
+  k: number,
+  o: { tipTo: Address; buyTo?: Address; send?: (call: { to: Address; data: Hex }) => Promise<Hex>; tip?: bigint },
+  onStatus: Status = () => {},
+): Promise<PrivateLaunch> {
+  deriveNotes(acct);
+  const pub = core.config.publicClient as PublicClient;
+  if (!o.tipTo || o.tipTo.toLowerCase() === zeroAddress) throw new Error("No keeper to send the launch.");
+  const done = await findLaunch(pub, core, launcher, k);
+  if (done.length) return done[0];
+  if (!(await vaultTakes(pub, l.feeAsset))) throw new Error("This pairing can't be launched privately: its creator fees couldn't come back into the private balance.");
+  const padId = await padIdOf(pub, launcher, l.pad);
+  const controller = boxController(core, k);
+  const dev = devAccount(core, k).address;
+  const destination = await acct.receiveAddress(routeIndex(core, k));
+  const salt = launchSalt(core, k);
+  const box = (await pub.readContract({ address: launcher.address, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller.address, dev, salt] })) as Address;
+  if ((await pub.getCode({ address: box }))?.length) throw new Error("This launch index was already used; use the next one (nextLaunchIndex).");
+  const cost = await noteLaunchCost(pub, l);
+  // a tip other than the estimate (tools and tests): the note changes with it
+  if (o.tip !== undefined) cost.note = grossFor(cost.value + cost.gas + (cost.tip = o.tip), await exitFeeBps(pub));
+  const x = {
+    padId: BigInt(padId), params: l.params(box), box: { controller: controller.address, destination }, salt,
+    payout: { buyTo: buyToOf(o.buyTo, [dev]), gasTo: dev, tipTo: o.tipTo, tip: cost.tip },
+  };
+  const actionHash = (await pub.readContract({ address: launcher.address, abi: LAUNCHER_ABI, functionName: "launchHash", args: [x] })) as Hex;
+
+  const note = await core.exactNote(HYPE, cost.note, onStatus);
+  onStatus("Proving the refund note");
+  const refundAmount = cost.note - (cost.note * MAX_EXIT_FEE_BPS + 9_999n) / 10_000n;
+  const refund = await core.depositFor(HYPE, refundAmount);
+  const nullifier = toHex(note.nullifier, { size: 32 });
+  const key: NoteEscrowKey = {
+    nullifier, amount: cost.note, actionHash, refundCommitment: refund.deposit.commitment, refundAmount,
+    exitKey: privateKeyToAccount(core.exitKeyFor(nullifier)).address,
+    deadline: (await pub.getBlock()).timestamp + NOTE_LAUNCH_LIFE,
+  };
+  const escrow = (await pub.readContract({ address: launcher.address, abi: LAUNCHER_ABI, functionName: "escrowFor", args: [key] })) as Address;
+  const digest = (await pub.readContract({ address: launcher.address, abi: LAUNCHER_ABI, functionName: "controllerDigest", args: [keccak256(encodeAbiParameters(ESCROW_KEY, [key]))] })) as Hex;
+  const sig = await controller.sign({ hash: digest });
+  const s = await core.spendProof(note, escrow, onStatus);
+  const data = encodeFunctionData({
+    abi: LAUNCHER_ABI,
+    functionName: "launchFromNote",
+    args: [
+      { proof: s.proof, root: s.root, nullifier: s.nullifier, amount: s.amount }, x,
+      { proof: refund.deposit.proof, commitment: refund.deposit.commitment, amount: refundAmount },
+      key.exitKey, key.deadline, sig,
+    ],
+  });
+  onStatus(`Launching on ${l.pad}`);
+  const send = o.send ?? ((c: { to: Address; data: Hex }) => core.config.submit({ kind: "launch", ...c } as never) as Promise<Hex>);
+  const launchTx = await send({ to: launcher.address, data });
+  const rc = await pub.waitForTransactionReceipt({ hash: launchTx, timeout: 300_000 });
+  if (rc.status !== "success") throw new Error("The launch transaction failed; your note wasn't spent.");
+  for (const lg of rc.logs) {
+    if (lg.address.toLowerCase() !== launcher.address.toLowerCase()) continue;
+    let name: string | undefined;
+    try {
+      name = decodeEventLog({ abi: LAUNCHER_ABI, data: lg.data, topics: lg.topics }).eventName;
+    } catch {}
+    if (name === "NoteRefunded") {
+      core.track({ commitment: refund.note.commitment, asset: HYPE, amount: refundAmount, secret: refund.note.secret });
+      await core.postSafe(refund.note.commitment, [refund.ticket], onStatus);
+      throw new LaunchRefunded(launchTx);
+    }
+  }
+  const found = await findLaunch(pub, core, launcher, k, rc.blockNumber);
+  if (!found.length) throw new Error("The launch didn't go through.");
+  return found[0];
+}
+
+/**
+ * The last way out of a note launch: when its note was taken out alone and the refund can't land either (the vault's
+ * deposit limit is full), its one-time exit key signs the escrow's money out to `to`, in the clear.
+ */
+export async function noteLaunchExit(core: GloamCore, launcher: Address, key: NoteEscrowKey, to: Address, send?: (call: { to: Address; data: Hex }) => Promise<Hex>): Promise<Hex> {
+  const pub = core.config.publicClient as PublicClient;
+  const escrow = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "escrowFor", args: [key] })) as Address;
+  const digest = (await pub.readContract({ address: launcher, abi: LAUNCHER_ABI, functionName: "exitDigest", args: [escrow, to] })) as Hex;
+  const signature = await privateKeyToAccount(core.exitKeyFor(key.nullifier)).sign({ hash: digest });
+  const data = encodeFunctionData({ abi: LAUNCHER_ABI, functionName: "exit", args: [key, to, signature] });
+  return (send ?? ((c: { to: Address; data: Hex }) => core.config.submit({ kind: "launch", ...c } as never) as Promise<Hex>))({ to: launcher, data });
 }
 
 // ── fees ───────────────────────────────────────────────────────────────────────────────────────────────────────

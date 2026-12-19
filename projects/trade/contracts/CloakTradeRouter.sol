@@ -5,8 +5,8 @@ pragma solidity 0.8.28;
  * Exact-input swaps through Elysium's Uniswap v4 PoolManager, on any pool whatever its hook (Montra's, Ascend's, and
  * any other launchpad's v4 pools), one or more hops, for a private trading seat or anyone else.
  *
- * - Everything goes back to the caller: there is no recipient argument, so a signed seat call can't be pointed
- *   elsewhere by whoever sends it.
+ * - What a trade brings goes to the order's `to` (zero: the caller), and any native change back to the caller. The
+ *   order is the seat's signed call, so whoever sends it can't point it elsewhere.
  * - Native HYPE in or out, wrapped or unwrapped through `wrapper` (a WETH-style token) when a pool trades the wrapped
  *   form (Ascend's WHYPE pools); tokens in are pulled from the caller (approve first).
  * - An optional tip in native HYPE to `tipTo` pays back whoever sent the transaction (our keeper): out of the native
@@ -62,6 +62,7 @@ contract CloakTradeRouter {
         address wrapper;
         address tipTo;
         uint256 tip;
+        address to; // who gets the output (zero: the caller)
     }
 
     IPoolManager public immutable poolManager;
@@ -72,7 +73,7 @@ contract CloakTradeRouter {
     address private transient _caller;
 
     /** amountIn is what the first pool took (less than the order's when it stopped at its price limit; the rest was refunded). */
-    event Swapped(address indexed caller, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 tip);
+    event Swapped(address indexed caller, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 tip, address to);
 
     error Expired();
     error EmptyRoute();
@@ -86,6 +87,7 @@ contract CloakTradeRouter {
     error Refused();
     error NoTipTo();
     error BadAmount(uint256 hop);
+    error BadRecipient();
 
     constructor(IPoolManager pm) {
         poolManager = pm;
@@ -115,6 +117,8 @@ contract CloakTradeRouter {
         if (cout == address(0) && !o.nativeOut) revert NotWrapped();
         // a tip goes somewhere: never burned at address zero
         if (o.tip > 0 && o.tipTo == address(0)) revert NoTipTo();
+        address to = o.to == address(0) ? msg.sender : o.to;
+        if (to == address(this) || to == address(poolManager)) revert BadRecipient();
         // what msg.value must be: the input when it's native, plus the tip unless a native output pays it
         uint256 needed = (o.nativeIn ? o.amountIn : 0) + (o.nativeOut ? 0 : o.tip);
         if (msg.value != needed) revert BadValue(msg.value, needed);
@@ -129,12 +133,12 @@ contract CloakTradeRouter {
         }
         if (out < o.minOut) revert TooLittle(out, o.minOut);
         if (tip > 0) _payNative(o.tipTo, tip);
-        if (o.nativeOut) _payNative(msg.sender, out);
-        else IERC20Pay.pay(cout, msg.sender, out);
+        if (o.nativeOut) _payNative(to, out);
+        else IERC20Pay.pay(cout, to, out);
         uint256 left = address(this).balance;
         if (left > 0) _payNative(msg.sender, left);
         _caller = address(0);
-        emit Swapped(msg.sender, o.nativeIn ? address(0) : cin, o.nativeOut ? address(0) : cout, paid, out, tip);
+        emit Swapped(msg.sender, o.nativeIn ? address(0) : cin, o.nativeOut ? address(0) : cout, paid, out, tip, to);
     }
 
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
