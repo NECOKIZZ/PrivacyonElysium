@@ -282,3 +282,8 @@ data is fine.
   callers should do the same.
 - The web launch screen on the new client: pick a launchpad, then its pairings and options.
 - Retire the old Montra-only launcher code in `projects/montra` once the new one is live.
+- **Maybe: a one-transaction launch through our own keeper** (Gloam's pattern, already built once in the first Montra
+  launcher's escrow path). The keeper would send the launch itself: the note leaves the vault to a one-time escrow
+  bound to every field of the launch, with a refund note and an exit key, so the launch address never holds HYPE in
+  the open between two steps. To work out first: staging the post-quantum proof (too big for one transaction), and how
+  the keeper is paid back for the gas (a tip out of the note).
