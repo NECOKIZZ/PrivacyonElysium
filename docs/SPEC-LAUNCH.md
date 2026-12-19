@@ -137,7 +137,7 @@ The pattern of Gloam's launcher, on our launcher and sent by our keeper (Cloak's
    at 1.5 times today's price: the launch, the note's spend, and writing the proofs to Gloam's proof stage in parts),
    plus Gloam's exit fee on the note.
 2. **Prove.** One private HYPE note of exactly that amount, a **refund note** made in advance (the note less the
-   vault's highest possible exit fee), a **one-time exit key** from the seed and the note (`exitKeyFor`), and a
+   vault's highest possible exit fee and the tip), a **one-time exit key** from the seed and the note (`exitKeyFor`), and a
    deadline (30 minutes). The note's unshield proof names a **one-time escrow**: an address CREATE2 derives from the
    note, the launch (pad, params, box, salt, where everything goes, the tip), the refund note, the exit key and the
    deadline. Changing anything names another escrow, and the vault refuses the proof.
@@ -149,17 +149,26 @@ The pattern of Gloam's launcher, on our launcher and sent by our keeper (Cloak's
    the launch address, and every HYPE left over to the launch address for its claims.
 5. **If the note was taken out alone** (anyone who sees the proof can send the unshield by itself): the money waits in
    the escrow, which only the launcher opens. The keeper's same call then puts it back into the vault as the refund
-   note (no tip, no launch), and the app throws `LaunchRefunded`. If even that can't land (the vault's deposit limit
-   is full), `noteLaunchExit` has the exit key sign the money out to an address of the creator's choice.
+   note (no launch, but the tip is still paid: the keeper's work is the same, and nobody can have it send refunds
+   for free), and the app throws `LaunchRefunded`. If even that can't land (the vault's deposit limit is full), the
+   creator resends the call later, or `noteLaunchExit` has the exit key sign the money out to an address of their
+   choice. Both need the prepared launch, which the app is handed before sending (`onPrepared`) and gets back on
+   any error (`err.prepared`): it keeps it until the launch lands.
 
 **A k launches once, whichever way.** The box comes from k's controller and launch address, so a second attempt for
-the same k (a retry, or the other way) fails before its note leaves the vault. `launchFromNote` also returns a launch
+the same k (a retry, or the other way) fails before its note leaves the vault. The launchpad's salt comes from the
+controller too: a note launch may name any launch address as `gasTo`, so someone who read a creator's launch address
+and salt from its staged parts could otherwise launch first with them, under a controller of their own, and take the
+creator's launchpad salt (reproduced on the fork before the fix). `launchFromNote` also returns a launch
 that already landed, like `launchPrivate`.
 
 **The keeper's rule.** It sends a `launchFromNote` only when the call tips its own address at least what the call
 costs in full (every part write and the call, estimated at the price when it sends, checked again just before), and
 passes a simulation (a made-up proof or a copied call with another signature fails there, free). The refund path
-pays no tip; it is sent under the caller's share of the keeper's hour. Launches are capped at 3 per note a day.
+pays the tip too. Launches are capped at 3 per note a day. Just before the call itself (after the parts), the keeper
+simulates it once more and doesn't send it if it would fail now. **What's left:** someone who spends their own note
+elsewhere while its parts are being written makes the keeper pay those part writes (no tip, no call); it's bounded by
+their share of the keeper's failed sends each hour, and costs them a cash-out each time.
 
 **Measured on a fork** (`npm run test:launch:note`): the call itself is the launch plus about 8.9M gas (10.0M in all on
 Montra, 14.4M on Ascend, well under a transaction's 32M); the part writes about 27.5M. At today's mainnet gas price
@@ -331,7 +340,8 @@ One-transaction launches are found the same way: their `Launched` event names th
 (`npm run test:launch:note` also checks: Montra with the first buy sent to an address of Alice's choice, Ascend, a
 two-step launch with `buyTo`, a k never launching twice, the keeper refusing untipped, under-tipped, re-signed,
 redirected and replayed launches with no note moving, a note taken out alone coming back as the refund note, another
-taken out by its exit key, and a new device finding every launch).
+taken out by its exit key, someone launching first with Alice's launch address and salt under their own controller
+without blocking her, and a new device finding every launch).
 
 ### C.2 In plain words
 

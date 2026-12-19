@@ -336,6 +336,20 @@ export async function noteLaunchCost(pub: PublicClient, l: PadLaunch): Promise<{
   return { value: l.value, gas, tip, note: grossFor(l.value + gas + tip, feeBps) };
 }
 
+/**
+ * A note launch, proved: keep it until the launch lands. With it, the same call can be sent again (`call`, through the
+ * keeper) and a note taken out alone can be brought back (the refund, by resending) or taken out by its exit key
+ * (`noteLaunchExit(core, launcher, key, to)`). Handed to `onPrepared` before it's sent, and attached to any error
+ * thrown after (`err.prepared`).
+ */
+export interface PreparedNoteLaunch {
+  launcher: Address;
+  k: number;
+  key: NoteEscrowKey;
+  escrow: Address;
+  call: { to: Address; data: Hex };
+}
+
 /** A note launch didn't happen: its note was taken out alone, and went back into the private balance as the refund note. */
 export class LaunchRefunded extends Error {
   constructor(readonly tx: Hex) {
@@ -372,7 +386,9 @@ export interface NoteEscrowKey {
  * Safe to retry with the same k: a launch that landed is returned as it is, and k's fee box can only be made once
  * (the same box as launchPrivate's), so a second try can't launch twice: it fails before its note leaves the vault.
  * If the note was taken out alone (anyone can send a proof they saw), the keeper's same call puts it back into the
- * private balance as the refund note made beforehand, and this throws LaunchRefunded.
+ * private balance as the refund note made beforehand (less the tip: the keeper's work is the same), and this throws
+ * LaunchRefunded. Keep what `onPrepared` hands over until the launch lands: if the refund can't land either (the
+ * vault's deposit limit is full), it's what resends the call later or takes the note out by its exit key.
  */
 export async function launchFromNote(
   core: GloamCore,
@@ -380,7 +396,7 @@ export async function launchFromNote(
   launcher: LauncherDeployment,
   l: PadLaunch,
   k: number,
-  o: { tipTo: Address; buyTo?: Address; send?: (call: { to: Address; data: Hex }) => Promise<Hex>; tip?: bigint },
+  o: { tipTo: Address; buyTo?: Address; send?: (call: { to: Address; data: Hex }) => Promise<Hex>; tip?: bigint; onPrepared?: (p: PreparedNoteLaunch) => void },
   onStatus: Status = () => {},
 ): Promise<PrivateLaunch> {
   deriveNotes(acct);
@@ -407,7 +423,9 @@ export async function launchFromNote(
 
   const note = await core.exactNote(HYPE, cost.note, onStatus);
   onStatus("Proving the refund note");
-  const refundAmount = cost.note - (cost.note * MAX_EXIT_FEE_BPS + 9_999n) / 10_000n;
+  // the refund still pays the keeper its tip: the note less the vault's highest fee and the tip
+  const refundAmount = cost.note - (cost.note * MAX_EXIT_FEE_BPS + 9_999n) / 10_000n - cost.tip;
+  if (refundAmount <= 0n) throw new Error("This launch's note is too small to cover its refund.");
   const refund = await core.depositFor(HYPE, refundAmount);
   const nullifier = toHex(note.nullifier, { size: 32 });
   const key: NoteEscrowKey = {
@@ -428,11 +446,19 @@ export async function launchFromNote(
       key.exitKey, key.deadline, sig,
     ],
   });
+  const prepared: PreparedNoteLaunch = { launcher: launcher.address, k, key, escrow, call: { to: launcher.address, data } };
+  o.onPrepared?.(prepared);
   onStatus(`Launching on ${l.pad}`);
   const send = o.send ?? ((c: { to: Address; data: Hex }) => core.config.submit({ kind: "launch", ...c } as never) as Promise<Hex>);
-  const launchTx = await send({ to: launcher.address, data });
-  const rc = await pub.waitForTransactionReceipt({ hash: launchTx, timeout: 300_000 });
-  if (rc.status !== "success") throw new Error("The launch transaction failed; your note wasn't spent.");
+  let launchTx: Hex;
+  let rc;
+  try {
+    launchTx = await send(prepared.call);
+    rc = await pub.waitForTransactionReceipt({ hash: launchTx, timeout: 300_000 });
+  } catch (e) {
+    throw Object.assign(e as Error, { prepared });
+  }
+  if (rc.status !== "success") throw Object.assign(new Error("The launch transaction failed; your note wasn't spent."), { prepared });
   for (const lg of rc.logs) {
     if (lg.address.toLowerCase() !== launcher.address.toLowerCase()) continue;
     let name: string | undefined;

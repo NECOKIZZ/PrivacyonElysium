@@ -26,8 +26,8 @@
  * The same wallet, rules and budget also send our launchers' one-transaction launches (CloakLauncher.launchFromNote):
  * a private note pays the launch, through a one-time escrow. Sent only when the call tips this keeper at least what it
  * costs in full (writing its proofs in parts, then the call itself, at today's price), and it passes a simulation (a
- * made-up proof or signature fails there, free). A launch whose note was taken out alone is the same call on its
- * refund path: it pays no tip (the note goes back to its owner) and is sent under the caller's share of the hour.
+ * made-up proof or signature fails there, free), again just before the call itself. A launch whose note was taken out
+ * alone is the same call on its refund path, which pays the tip too.
  * The exit (a one-time key's signed way out) is small and sent the same way.
  */
 import { decodeFunctionData, encodeFunctionData, keccak256, pad, parseAbi, parseEther, toFunctionSelector, zeroAddress, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
@@ -240,10 +240,9 @@ export function createSeatRelay(o: SeatRelayOptions) {
     const account = sp.nullifier.slice(0, 42) as Address;
     const spent = (await pub.readContract({ address: vault, abi: READ, functionName: "isSpent", args: [sp.nullifier] }).catch(() => null)) as boolean | null;
     if (spent === null) throw fail(503, "the vault can't be read right now, try again");
-    // its note already left the vault: the call only puts it back (no tip, and no launch)
-    if (spent) return { fn: "launchRefund", account, name: "Launch", staged, cap: LAUNCH_GAS_CAP };
+    // the launch, or (its note already left the vault alone) the refund: both pay the tip, and must cover their cost
     if (lc(x.payout.tipTo) !== lc(me)) throw fail(400, `a launch tips this keeper (${me}) for its gas`);
-    return { fn: "launch", account, name: "Launch", staged, cap: LAUNCH_GAS_CAP, tip: x.payout.tip };
+    return { fn: spent ? "launchRefund" : "launch", account, name: "Launch", staged, cap: LAUNCH_GAS_CAP, tip: x.payout.tip };
   }
 
   async function check(body: { to: Address; data: Hex }): Promise<Checked> {
@@ -398,6 +397,10 @@ export function createSeatRelay(o: SeatRelayOptions) {
               await coversGas(tip, g.writes + g.call);
             }
             for (const w of remainingWrites(plan, await writtenParts(pub, plan))) await send(plan.stage, w.data as Hex);
+            // once more before the call itself: the chain may have moved while the parts went (a note spent elsewhere)
+            await pub.call({ account: me, to: body.to, data: body.data }).catch((e) => {
+              throw fail(400, `this call would fail now: ${(e as { shortMessage?: string }).shortMessage ?? (e as Error).message}`);
+            });
             h = await send(plan.stage, plan.forward as Hex);
           }
           landed = true;

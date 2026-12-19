@@ -23,18 +23,20 @@ interface IERC20Launch {
  * launcher as the creator. Two ways in:
  *
  *  - launch(): sent by a launch's own address (made from the creator's private account, funded by a cash out from the
- *    vault), paying with msg.value. Bound to the sender: the launchpad salt is keccak(sender, salt), and the fee box's
- *    address comes from it, so a copy sent by anyone else makes a different token and box.
+ *    vault), paying with msg.value. Bound to the sender and the box's controller: the launchpad salt and the fee box's
+ *    address both come from keccak(controller, keccak(sender, salt)), so a copy sent by anyone else makes a different
+ *    token and box.
  *  - launchFromNote(): one transaction, sent by a relay (our keeper): one private HYPE note leaves the vault to a
  *    one-time escrow whose address CREATE2 derives from everything about the launch (the note, the pad and its params,
  *    the box, the salt, where everything goes, the keeper's tip, a refund note, a one-time exit key and a deadline),
  *    the pattern of Gloam's launcher. Only the note's owner can start one (the proof needs its secret); a copy changed
  *    in any way names another escrow, which the vault refuses. The box's controller signs the escrow too, so nobody can
  *    launch under someone else's controller. Bound like a launch() sent by `gasTo`, so the k-th launch of a creator
- *    makes the same box either way, and can only ever happen once.
+ *    makes the same box either way, and can only ever happen once; naming someone else's launch address as `gasTo`
+ *    under a controller of one's own makes a different box and launchpad salt, so it can't block theirs.
  *    If someone sends the note's unshield alone (the proof is public once sent), the money waits at the escrow, which
  *    only this launcher opens: the same call then puts it back into the vault as the owner's refund note, made
- *    beforehand. If even that can't land (the vault's deposit limit is full), exit() sends it to an address the
+ *    beforehand, and still pays the relay its tip. If even that can't land (the vault's deposit limit is full), exit() sends it to an address the
  *    one-time exit key signs for.
  *
  * Either way the first buy's tokens go to `buyTo` (the sender or `gasTo` when not given) and every HYPE left over to
@@ -185,8 +187,9 @@ contract CloakLauncher is IEscrowPayee {
 
     /**
      * Launch paid by one private HYPE note, in one transaction a relay sends (see above). When the note was already
-     * taken out to this launch's escrow by someone else, puts it back into the vault as the refund note `r` instead
-     * (then no tip is paid, and `sig` isn't checked: the money only goes back to its owner).
+     * taken out to this launch's escrow by someone else, puts it back into the vault as the refund note `r` instead,
+     * still paying the tip (the relay's work is the same), so `r` is made for the note less the vault's highest fee and
+     * the tip. `sig` isn't checked then: the money only goes back to its owner and to the tip the owner set.
      * @param sig The box controller's signature of controllerDigest(escrow salt): only the creator launches under it.
      * @return token The new token (address(0) on a refund).
      */
@@ -198,7 +201,7 @@ contract CloakLauncher is IEscrowPayee {
         if (r.amount == 0 || r.amount > s.amount) revert BadRefund();
         bytes32 esalt = keccak256(abi.encode(EscrowKey(s.nullifier, s.amount, launchHash(x), r.commitment, r.amount, exitKey, deadline)));
         if (vault.isSpent(s.nullifier)) {
-            _refund(s.nullifier, r, esalt, x.box.destination);
+            _refund(s.nullifier, r, esalt, x);
         } else {
             if (block.timestamp > deadline) revert Expired();
             if (_recover(controllerDigest(esalt), sig) != x.box.controller) revert BadSignature();
@@ -220,12 +223,20 @@ contract CloakLauncher is IEscrowPayee {
         return _launch(x.padId, x.params, x.box, p.gasTo, x.salt, available - p.tip, p.buyTo == address(0) ? p.gasTo : p.buyTo, p.gasTo);
     }
 
-    /** The unshield landed alone: open the escrow and put its money back as the refund note; the rest to `rest`. */
-    function _refund(bytes32 nullifier, Refund calldata r, bytes32 esalt, address rest) private {
+    /**
+     * The unshield landed alone: open the escrow, pay the sender its tip (it sends this call just as it would the
+     * launch), and put the money back as the refund note; what's left (rounding) to the box's destination.
+     */
+    function _refund(bytes32 nullifier, Refund calldata r, bytes32 esalt, NoteLaunch calldata x) private {
+        Payout calldata p = x.payout;
         uint256 got = _open(esalt);
-        if (got < r.amount) revert BadRefund();
+        if (got < r.amount + p.tip) revert BadRefund();
+        if (p.tip > 0) {
+            if (p.tipTo == address(0)) revert ZeroAddress();
+            _pay(p.tipTo, p.tip);
+        }
         vault.shieldBound{value: r.amount}(address(0), r.amount, r.commitment, r.proof);
-        _pay(rest, got - r.amount);
+        _pay(x.box.destination, got - r.amount - p.tip);
         emit NoteRefunded(nullifier, r.commitment, r.amount);
     }
 
@@ -274,7 +285,7 @@ contract CloakLauncher is IEscrowPayee {
         return payee == address(0) ? address(this) : payee;
     }
 
-    /** The salt a launchpad gets for `sender`'s `salt`. */
+    /** keccak(sender, salt); a launchpad's salt is keccak(controller, this), the same as the fee box's. */
     function boundSalt(address sender, bytes32 salt) public pure returns (bytes32) {
         return keccak256(abi.encode(sender, salt));
     }
@@ -361,9 +372,12 @@ contract CloakLauncher is IEscrowPayee {
         if (b.controller == address(0) || b.destination == address(0)) revert ZeroAddress();
         address pad = pads[padId];
         if (buyTo == address(this) || buyTo == address(vault) || buyTo == pad) revert BadRecipient();
-        bytes32 bound = boundSalt(sender, salt);
-        box = _makeBox(b, bound);
+        // the box and the launchpad's salt both come from the controller as well as the sender: a note launch may name
+        // any launch address as gasTo, so without the controller someone could take a creator's launchpad salt first
+        bytes32 bound = _boxSalt(b.controller, boundSalt(sender, salt));
+        box = _makeBox(bound);
         if (buyTo == box) revert BadRecipient();
+        _initBox(box, b);
         ICloakPad.Launched memory l = ICloakPad(pad).launch{value: value}(params, box, address(this), bound);
         CloakLaunchBox(payable(box)).setPool(pad, l.feeAsset, l.wrapped, l.pull);
         token = l.token;
@@ -415,13 +429,16 @@ contract CloakLauncher is IEscrowPayee {
         emit PadAdded(pads.length - 1, pad, ICloakPad(pad).name());
     }
 
-    function _makeBox(Box calldata b, bytes32 bound) private returns (address box) {
+    /** The box at `s` (keccak(controller, keccak(sender, salt)), as predictBox has it): made once, never twice. */
+    function _makeBox(bytes32 s) private returns (address box) {
         bytes memory code = _cloneCode();
-        bytes32 s = _boxSalt(b.controller, bound);
         assembly ("memory-safe") {
             box := create2(0, add(code, 0x20), mload(code), s)
         }
         if (box == address(0)) revert ZeroAddress();
+    }
+
+    function _initBox(address box, Box calldata b) private {
         CloakLaunchBox(payable(box)).initialize(b.controller, b.destination);
     }
 

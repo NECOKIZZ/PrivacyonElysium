@@ -18,7 +18,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import {
-  createPublicClient, createWalletClient, decodeFunctionData, encodeFunctionData, formatEther, http, parseAbi, parseEther, toHex, zeroAddress,
+  createPublicClient, createWalletClient, decodeFunctionData, encodeAbiParameters, encodeFunctionData, formatEther, http, keccak256, parseAbi, parseEther, toHex, zeroAddress,
   type Address, type Hex, type PublicClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -27,12 +27,16 @@ import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, PRIVACY, privacyUnlockConfig } from
 import { ABI as MONTRA, launchRows, montraAddresses, tokenInfo } from "../projects/montra/src/index.js";
 import {
   LAUNCHER_ABI, LaunchRefunded, NOTE_SPEND_GAS, PAD_ARGS, ascendLaunch, boxController, claimFees, deployLauncher, devAccount, findLaunch,
-  launchFromNote, launchPrivate, montraLaunch, noteLaunchCost, noteLaunchExit, recoverLaunches, type NoteEscrowKey, type PadLaunch,
+  launchFromNote, launchPrivate, launchSalt, montraLaunch, noteLaunchCost, noteLaunchExit, recoverLaunches, type NoteEscrowKey, type PadLaunch, type PreparedNoteLaunch,
 } from "../projects/launch/src/index.js";
 import { createKeeper } from "../services/keeper/src/keeper.js";
 
 const ERC20 = parseAbi(["function balanceOf(address) view returns (uint256)", "function approve(address,uint256) returns (bool)"]);
 const VAULT = parseAbi(["function unshield(bytes proof, bytes32 root, bytes32 nullifier, address asset, address to, uint256 amount)", "function isSpent(bytes32) view returns (bool)"]);
+const ESCROW_KEY_TYPE = [{ type: "tuple", components: [
+  { name: "nullifier", type: "bytes32" }, { name: "amount", type: "uint256" }, { name: "actionHash", type: "bytes32" }, { name: "refundCommitment", type: "bytes32" },
+  { name: "refundAmount", type: "uint256" }, { name: "exitKey", type: "address" }, { name: "deadline", type: "uint256" },
+] }] as const;
 const PORT = 8614;
 const RPC = `http://127.0.0.1:${PORT}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -169,6 +173,39 @@ try {
   const e5 = await refused(send({ to: L.address, data: replay! }));
   check(!!e5 && /would fail/.test(e5), "replaying a launch that landed is refused: its escrow was used");
 
+  // ── 4b. someone launches first with Alice's launch address and salt, under a controller of their own ──
+  log("4b. Mallory launches first naming Alice's next launch address and salt (seen in the staged parts), her own controller");
+  const M = await GloamPrivate.unlock(mallory, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit: (c: never) => keeper.submit(c), logChunk: 50_000n } as never);
+  const mcore = M.cores[0] as GloamCore;
+  await M.shieldHype(mallory, parseEther("5"));
+  const kA = 7;
+  const aliceDev = devAccount(core, kA).address;
+  const aliceSalt = launchSalt(core, kA);
+  const mController = privateKeyToAccount(generatePrivateKey());
+  const lm7 = await montra("Squat", 0n);
+  const mBox = (await pub.readContract({ address: L.address, abi: LAUNCHER_ABI, functionName: "predictBox", args: [mController.address, aliceDev, aliceSalt] })) as Address;
+  const mx = { padId: 0n, params: lm7.params(mBox), box: { controller: mController.address, destination: mallory.account.address }, salt: aliceSalt, payout: { buyTo: zeroAddress, gasTo: aliceDev, tipTo: keeperAt, tip: (await noteLaunchCost(pub, lm7)).tip } };
+  const mNoteAmount = parseEther("0.2");
+  const mNote = await mcore.exactNote(HYPE, mNoteAmount);
+  const mRefundAmount = mNoteAmount - mNoteAmount / 100n;
+  const mRefund = await mcore.depositFor(HYPE, mRefundAmount);
+  const mNul = toHex(mNote.nullifier, { size: 32 });
+  const mKey: NoteEscrowKey = {
+    nullifier: mNul, amount: mNoteAmount, actionHash: (await pub.readContract({ address: L.address, abi: LAUNCHER_ABI, functionName: "launchHash", args: [mx] })) as Hex,
+    refundCommitment: mRefund.deposit.commitment, refundAmount: mRefundAmount, exitKey: mallory.account.address, deadline: 2n ** 40n,
+  };
+  const mEscrow = (await pub.readContract({ address: L.address, abi: LAUNCHER_ABI, functionName: "escrowFor", args: [mKey] })) as Address;
+  const mDigest = (await pub.readContract({ address: L.address, abi: LAUNCHER_ABI, functionName: "controllerDigest", args: [keccak256(encodeAbiParameters(ESCROW_KEY_TYPE, [mKey]))] })) as Hex;
+  const ms = await mcore.spendProof(mNote, mEscrow);
+  const squat = await refused(send({
+    to: L.address,
+    data: encodeFunctionData({ abi: LAUNCHER_ABI, functionName: "launchFromNote", args: [{ proof: ms.proof, root: ms.root, nullifier: ms.nullifier, amount: ms.amount }, mx, { proof: mRefund.deposit.proof, commitment: mRefund.deposit.commitment, amount: mRefundAmount }, mallory.account.address, 2n ** 40n, await mController.sign({ hash: mDigest })] as never }),
+  }));
+  log(`   Mallory's launch: ${squat ?? "landed"}`);
+  check(squat === null, "(Mallory's own launch lands: it's hers, under her controller)");
+  const a7 = await refused(launchFromNote(core, A as never, L, await montra("Alice Seven", 0n), kA, { tipTo: keeperAt, send }, step));
+  check(a7 === null, `Alice's own launch with that index still goes through (${a7?.split("\n")[0] ?? "it did"})`);
+
   // ── 5. a note sent out alone: refund, or exit ──
   log("5. Mallory sends a launch's note out alone, before the keeper's call");
   const stage = walletCoreSubmitter(pub, mallory as never);
@@ -182,26 +219,32 @@ try {
   }
   const p5 = await privateOf();
   const lf = await montra("Front Run", 0n);
-  const n5 = (await noteLaunchCost(pub, lf)).note;
-  const e6 = await launchFromNote(core, A as never, L, lf, 5, { tipTo: keeperAt, send: async (c) => (await frontRun(c), send(c)) }, step).then(() => null, (e) => e);
+  const c5 = await noteLaunchCost(pub, lf);
+  const n5 = c5.note;
+  const k5 = await pub.getBalance({ address: keeperAt });
+  let fr5: { key: NoteEscrowKey; escrow: Address } | undefined;
+  const e6 = await launchFromNote(core, A as never, L, lf, 5, { tipTo: keeperAt, send: async (c) => ((fr5 = await frontRun(c)), send(c)) }, step).then(() => null, (e) => e);
   check(e6 instanceof LaunchRefunded, "the keeper's call put the note back: LaunchRefunded");
   const back = (await privateOf()) - (p5 - n5);
-  check(back > 0n && back >= (n5 * 99n) / 100n, `the refund note is in Alice's private balance (${formatEther(back)} of ${formatEther(n5)} HYPE)`);
+  check(back > 0n && back === fr5!.key.refundAmount && back >= (n5 - n5 / 100n - c5.tip) * 99n / 100n, `the refund note is in Alice's private balance: the note less the exit fee and the tip (${formatEther(back)} of ${formatEther(n5)} HYPE)`);
+  check((await pub.getBalance({ address: keeperAt })) > k5, "the refund paid the keeper too: it didn't send it for free");
   check((await findLaunch(pub, core, L, 5)).length === 0, "and nothing was launched");
   let fr: { key: NoteEscrowKey; escrow: Address } | undefined;
-  await refused(launchFromNote(core, A as never, L, await montra("Exit Way", 0n), 6, { tipTo: keeperAt, send: async (c) => ((fr = await frontRun(c)), Promise.reject(new Error("held"))) }, step));
+  let kept: PreparedNoteLaunch | undefined;
+  const e8 = await launchFromNote(core, A as never, L, await montra("Exit Way", 0n), 6, { tipTo: keeperAt, onPrepared: (p) => (kept = p), send: async (c) => ((fr = await frontRun(c)), Promise.reject(new Error("held"))) }, step).then(() => null, (e) => e);
+  check(!!kept && (e8 as { prepared?: PreparedNoteLaunch })?.prepared === kept && kept.escrow === fr!.escrow, "the app is handed the prepared launch (its escrow key), and gets it back on the error");
   const waiting = await pub.getBalance({ address: fr!.escrow });
   const exitTo = privateKeyToAccount(generatePrivateKey()).address;
   const e7 = await refused(noteLaunchExit(core, L.address, { ...fr!.key, exitKey: mallory.account.address }, exitTo, (c) => mallory.sendTransaction({ to: c.to, data: c.data }).then(wait).then((r) => r.transactionHash)));
   check(!!e7, "nobody else can take a waiting escrow out");
-  await noteLaunchExit(core, L.address, fr!.key, exitTo, (c) => mallory.sendTransaction({ to: c.to, data: c.data }).then(wait).then((r) => r.transactionHash));
+  await noteLaunchExit(core, L.address, kept!.key, exitTo, (c) => mallory.sendTransaction({ to: c.to, data: c.data }).then(wait).then((r) => r.transactionHash));
   check(waiting > 0n && (await pub.getBalance({ address: exitTo })) === waiting, `its one-time exit key took the waiting ${formatEther(waiting)} HYPE out to the address it signed for`);
 
   // ── 6. recovery ──
   log("6. A new device finds every launch from the seed alone");
   const B = await GloamPrivate.unlock(alice, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit: (c: never) => keeper.submit(c), logChunk: 50_000n } as never);
   const found = await recoverLaunches(pub, B.cores[0] as GloamCore, [L]);
-  check([0, 1, 2, 4].every((k) => found.some((f) => f.k === k)) && found.length === 4, `recoverLaunches finds launches 0, 1, 2 and 4 (found ${found.map((f) => f.k).join(",")})`);
+  check([0, 1, 2, 4, 7].every((k) => found.some((f) => f.k === k)) && found.length === 5, `recoverLaunches finds launches 0, 1, 2, 4 and 7, not Mallory's (found ${found.map((f) => f.k).join(",")})`);
   check(found.every((f) => f.dev === devAccount(core, f.k).address && boxController(core, f.k).address !== zeroAddress), "each under its own launch address and controller");
 } catch (e) {
   console.error(e);
