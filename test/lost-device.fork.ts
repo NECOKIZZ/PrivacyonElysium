@@ -3,7 +3,8 @@
  * HYPE pair with a first buy, a KNTQ pair), trades privately (HYPE and KNTQ pairs, her own token too), and a sale is
  * cut off half way. Then her device is gone: everything it kept is dropped. A new device with only her wallet must
  * find and finish everything from the chain: her private balance, both launches and their fee boxes (HYPE and KNTQ
- * fees), the first buy's tokens, every holding, the cut-off sale, the launch addresses' leftover HYPE.
+ * fees), the first buy's tokens, the trading account with every holding, the cut-off cash-out, the launch addresses'
+ * leftover HYPE.
  * Every private call is sent by our keeper (services/keeper, in process).
  *
  *   npm run build:trade && npm run test:lost-device
@@ -13,13 +14,16 @@ import { join } from "node:path";
 import { createPublicClient, createWalletClient, encodeFunctionData, formatEther, http, parseAbi, parseEther, toHex, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { GloamPrivate, elysium, type GloamCore } from "@cloakely/sdk";
-import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, privacyUnlockConfig, seatCall } from "../projects/eloscape/src/index.js";
+import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, privacyUnlockConfig } from "../projects/eloscape/src/index.js";
 import {
   ABI, claimFeeBox, deployLauncher, devBalance, launchPrivate, launchRows, montraAddresses, montraTokens, nextLaunchIndex, reclaimLaunchAddress,
   recoverLaunches, sellDevTokens, tokenInfo,
 } from "../projects/montra/src/index.js";
 import { PANTHEON_POOL } from "../projects/pantheon/src/index.js";
-import { KNTQ, USDC, buyPrivately, bringHome, deployRouter, findMarket, isHype, orderFor, recoverPositions, sellPrivately, simulateOrder, swapCall, type TradeSetup } from "../projects/trade/src/index.js";
+import {
+  KNTQ, USDC, balancesOf, buyPrivately, cashOut, deployRouter, findMarket, finishCashOut, fundTradingAccount, isHype, planFunding, recoverTrading, sellPrivately, sendFrom,
+  tradingAccount, type TradeSetup,
+} from "../projects/trade/src/index.js";
 import { createKeeper } from "../services/keeper/src/keeper.js";
 import { defaultApps } from "../services/keeper/src/apps.js";
 
@@ -75,7 +79,7 @@ try {
   const router = await deployRouter(deployer as never, pub);
   const keeper = createKeeper({ publicClient: pub, relayWallet: relayer as never, seatWallet: seater as never, apps: defaultApps(pub, [router]), hourlySpendWei: parseEther("50") });
   const submit = (call: { kind: string; to: Address; data: Hex }) => keeper.submit(call, "alice");
-  const setup: TradeSetup = { router, keeper: { address: seater.account.address, tip: parseEther("0.0005") } };
+  const setup: TradeSetup = { router, owner: alice.account.address };
   note(`launcher ${launcher}, router ${router}, keeper in process`);
   const unlock = (records: { load: () => never; save: (x: unknown[]) => void }) =>
     GloamPrivate.unlock(alice as never, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit, logChunk: 50_000n, records } as never);
@@ -120,25 +124,29 @@ try {
   }
   note("Bob bought and half sold both tokens");
 
-  console.log("\n3 · Device 1: Alice trades privately");
+  console.log("\n3 · Device 1: Alice funds her trading account and trades");
+  const ta = tradingAccount(A as never);
+  const fromBlock = await pub.getBlockNumber();
+  await fundTradingAccount(A as never, await planFunding(A as never, HYPE, parseEther("2")), {}, say);
+  await fundTradingAccount(A as never, await planFunding(A as never, KNTQ, parseEther("40")), {}, say);
+  const tb = await balancesOf(pub, ta.address);
+  check(tb.hype > parseEther("2") && tb.kntq === parseEther("40"), `trading account ${ta.address.slice(0, 10)}…: ${formatEther(tb.hype)} HYPE, ${formatEther(tb.kntq)} KNTQ`);
   const top = (await montraTokens({ sort: "volume", limit: 1 }))[0] as { address?: Address; token?: Address };
   const mTop = await findMarket(pub, (top.address ?? top.token)!);
   const m1 = await findMarket(pub, L1.token);
   const m2 = await findMarket(pub, L2.token);
   check(isHype(mTop.pay) && isHype(m1.pay) && m2.pay.toLowerCase() === KNTQ.toLowerCase(), `${mTop.symbol} and ${m1.symbol} trade against HYPE, ${m2.symbol} against KNTQ`);
   const p1 = await buyPrivately(A as never, setup, mTop, { amount: parseEther("1") }, say);
-  await sellPrivately(A as never, setup, p1.position, { shareBps: 5_000 }, say);
+  await sellPrivately(A as never, setup, mTop, { shareBps: 5_000 }, say);
   const p3 = await buyPrivately(A as never, setup, m1, { amount: parseEther("0.5") }, say);
   const p2 = await buyPrivately(A as never, setup, m2, { amount: parseEther("40") }, say);
   check(p1.got > 0n && p2.got > 0n && p3.got > 0n, `holdings: half of ${formatEther(p1.got)} ${mTop.symbol}, ${formatEther(p3.got)} ${m1.symbol}, ${formatEther(p2.got)} ${m2.symbol} (bought with 40 KNTQ)`);
-  // a sale cut off half way: the seat sells its KNTQ-pair token, then the device is lost before the KNTQ goes home
-  const s2 = p2.position.seat;
-  await seatCall(core, s2, { target: m2.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [router, p2.got] }) });
-  const o = orderFor(m2, "sell", p2.got, { deadline: (await pub.getBlock()).timestamp + 600n, tip: parseEther("0.002"), tipTo: seater.account.address });
-  const exp = await simulateOrder(pub, router, o, s2.account);
-  await seatCall(core, s2, { target: router, ...swapCall({ ...o, minOut: (exp * 97n) / 100n }) });
-  const stranded = await bal(KNTQ, s2.account);
-  check(stranded > 0n, `cut off half way: the ${m2.symbol} sold, ${formatEther(stranded)} KNTQ still in its seat`);
+  // a cash-out cut off half way: the token sells, its KNTQ reaches the account's receive address, the device is lost
+  const s2 = await sellPrivately(A as never, setup, m2, {}, say);
+  const home = await A.receiveAddress(ta.home);
+  await sendFrom(pub, ta, { to: KNTQ, data: encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [home, s2.got] }) });
+  const stranded = await bal(KNTQ, home);
+  check(stranded === s2.got && stranded > 0n, `cut off half way: the ${m2.symbol} sold, ${formatEther(stranded)} KNTQ waiting at the receive address`);
 
   const before = { hype: await holds(core, HYPE), kntq: await holds(core, KNTQ), usdc: await holds(core, USDC) };
   note(`private at the moment the device is lost: ${fmt(before.hype, HYPE)}, ${fmt(before.kntq, KNTQ)}, ${fmt(before.usdc, USDC)}`);
@@ -166,22 +174,25 @@ try {
   const sd = await sellDevTokens(bCore, B as never, L1b, 10_000, say);
   check(sd.sold === dev1 && (await holds(bCore, HYPE)) > h0, `sold the first buy's ${formatEther(sd.sold)} ${L1.symbol}: +${formatEther((await holds(bCore, HYPE)) - h0)} HYPE private`);
 
-  console.log("\n6 · Device 2 finds every holding and finishes the cut-off sale");
-  const found = await recoverPositions(B as never, router, { logChunk: 5_000_000n });
-  const byToken = (t: Address) => found.find((f) => f.market.token.toLowerCase() === t.toLowerCase());
-  check(found.length === 3 && !!byToken(mTop.token) && !!byToken(L1.token) && !!byToken(L2.token), `found ${found.length} holdings: ${found.map((f) => `${f.market.symbol}${f.waiting ? " (sale waiting)" : ""}`).join(", ")}`);
-  check(!!byToken(L2.token)?.waiting && byToken(L2.token)!.tokens === 0n, `${m2.symbol}: sold, its KNTQ waiting to go home`);
+  console.log("\n6 · Device 2 finds the trading account, its holdings and the cut-off cash-out");
+  const found = await recoverTrading(B as never, setup, { fromBlock });
+  const byToken = (x: Address) => found.holdings.find((f) => f.market.token.toLowerCase() === x.toLowerCase());
+  check(found.account === ta.address, "the same trading account, from the wallet alone");
+  check(found.holdings.length === 2 && !!byToken(mTop.token) && !!byToken(L1.token), `found ${found.holdings.length} holdings: ${found.holdings.map((f) => `${f.market.symbol} ${formatEther(f.tokens)}`).join(", ")} (the sold-out ${m2.symbol} isn't listed)`);
+  check(found.waiting.some((w) => w.asset.toLowerCase() === KNTQ.toLowerCase() && w.amount === stranded), `the cut-off cash-out: ${formatEther(stranded)} KNTQ waiting`);
   const kn0 = await holds(bCore, KNTQ);
-  await bringHome(B as never, byToken(L2.token)!, say);
+  await finishCashOut(B as never, 0, say);
   const kn1 = await holds(bCore, KNTQ);
-  check(kn1 - kn0 === stranded && (await bal(KNTQ, s2.account)) === 0n, `the cut-off sale finished: +${fmt(kn1 - kn0, KNTQ)} private`);
-  for (const t of [mTop.token, L1.token]) {
-    const f = byToken(t)!;
-    const hb = await holds(bCore, HYPE);
-    await sellPrivately(B as never, setup, f, {}, say);
-    check((await bal(t, f.seat.account)) === 0n && (await holds(bCore, HYPE)) > hb, `sold ${f.market.symbol} from device 2: +${formatEther((await holds(bCore, HYPE)) - hb)} HYPE private`);
+  check(kn1 - kn0 === stranded && (await bal(KNTQ, home)) === 0n, `the cut-off cash-out finished: +${fmt(kn1 - kn0, KNTQ)} private`);
+  for (const f of found.holdings) {
+    const r = await sellPrivately(B as never, setup, f.market, {}, say);
+    check(r.got > 0n && (await bal(f.market.token, ta.address)) === 0n, `sold ${f.market.symbol} from device 2: +${formatEther(r.got)} HYPE in the trading account`);
   }
-  check((await recoverPositions(B as never, router, { logChunk: 5_000_000n })).length === 0, "nothing left open");
+  const hb6 = await holds(bCore, HYPE);
+  await cashOut(B as never, HYPE, { all: true }, say);
+  check((await holds(bCore, HYPE)) > hb6, `cashed everything out: +${formatEther((await holds(bCore, HYPE)) - hb6)} HYPE private`);
+  const after = await recoverTrading(B as never, setup, { fromBlock });
+  check(after.holdings.length === 0 && after.waiting.length === 0, "nothing left open");
 
   console.log("\n7 · Device 2 brings the launch addresses' leftover gas home");
   for (const l of launches) {

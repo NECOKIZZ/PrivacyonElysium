@@ -27,7 +27,7 @@
     "test:launch:note": "NODE_USE_ENV_PROXY=1 tsx test/launch-note.fork.ts",
     "test:keeper-http": "tsx test/keeper-http.check.ts",
     "test:trade": "NODE_USE_ENV_PROXY=1 tsx test/trade.fork.ts",
-    "test:trade:recovery": "NODE_USE_ENV_PROXY=1 tsx test/trade-recovery.fork.ts",
+    "test:trade:account": "tsx test/trade-account.check.ts",
     "keeper": "npm start -w services/keeper",
     "test:lost-device": "NODE_USE_ENV_PROXY=1 tsx test/lost-device.fork.ts"
   },

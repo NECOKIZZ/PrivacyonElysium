@@ -1,7 +1,8 @@
 /**
- * Phase 2 (docs/SPEC-PRIVATE-LAUNCHPADS.md): private trading on Montra and Ascend from a private balance, on a fork
- * of Elysium mainnet, with every private call sent by OUR keeper (services/keeper, in process: Cloak's relay code for
- * the vault, memos and receive addresses, our seat rules for seats). Nothing goes through Cloak's relay.
+ * Private trading from the trading account (docs/SPEC-TRADE.md), on a fork of Elysium mainnet: Montra, an Ascend WHYPE
+ * pair and an Ascend USDC pair. The private balance funds the account and takes back what it cashes out; those calls
+ * go through our keeper in process (Cloak's relay code for the vault and receive addresses). Trading itself is the
+ * account's own transactions: no proof, no relay, no keeper. Checks the spec's "done when" list (E.2).
  *
  *   npm run build:trade && npm run test:trade
  */
@@ -9,20 +10,20 @@ import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import {
   concat, createPublicClient, createWalletClient, decodeAbiParameters, decodeEventLog, encodeAbiParameters, encodeFunctionData, formatEther, formatUnits, http, keccak256,
-  parseAbi, parseAbiItem, parseAbiParameters, parseEther, toHex, zeroAddress, type Address, type Hex, type PublicClient,
+  parseAbi, parseEventLogs, parseAbiItem, parseAbiParameters, parseEther, toHex, zeroAddress, type Address, type Hex, type PublicClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { GloamPrivate, elysium, type GloamCore } from "@cloakely/sdk";
-import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, privacyUnlockConfig, seatCall, signSeatCall, type ReceiveRoute } from "../projects/eloscape/src/index.js";
+import { ELYSIUM_MAINNET, ELYSIUM_RPC, HYPE, privacyUnlockConfig } from "../projects/eloscape/src/index.js";
 import { montraTokens } from "../projects/montra/src/index.js";
-import { PANTHEON_POOL, collectUsdc } from "../projects/pantheon/src/index.js";
+import { PANTHEON_POOL } from "../projects/pantheon/src/index.js";
 import {
-  ASCEND, ROUTER_ABI, USDC, buyPrivately, poolIdOf, deployRouter, findMarket, orderFor, positionView, quote, quoteHops, recoverPositions, rescueAccount,
-  rescueAfterTimeout, rollOver, sellFromRescue, sellPrivately, simulateOrder, swapCall, isHype, type Market, type TradeSetup,
+  ASCEND, GAS_RESERVE, NeedsFunds, USDC, balancesOf, buyPrivately, cashOut, deployRouter, findMarket, finishCashOut, fundTradingAccount, isHype, orderFor, planFunding,
+  quote, quoteHops, recoverTrading, sellPrivately, sendFrom, simulateOrder, swapCall, tokensBought, tradingAccount, type Market, type TradeSetup,
 } from "../projects/trade/src/index.js";
+import { LAUNCHER_ABI, PAD_ARGS, ascendLaunch, deployLauncher } from "../projects/launch/src/index.js";
 import { createKeeper } from "../services/keeper/src/keeper.js";
 import { defaultApps } from "../services/keeper/src/apps.js";
-import { fallbackIndex } from "../projects/eloscape/src/recover.js";
 
 const PORT = 8600;
 const RPC = `http://127.0.0.1:${PORT}`;
@@ -62,52 +63,41 @@ const WRAP = parseAbi(["function deposit() payable"]);
 const bal = (token: Address, who: Address) => pub.readContract({ address: token, abi: ERC20, functionName: "balanceOf", args: [who] }) as Promise<bigint>;
 const fails = async (p: Promise<unknown>) => p.then(() => null, (e: Error) => e.message.split("\n")[0]);
 
-// ── Ascend launches on the fork, from a real launch's calldata (test/ascend-probe.fork.ts) ──
-const LAUNCH_SEL = "0x01c2cec9";
-const PARAMS = "(string name,string symbol,address quote,uint256 devBuyQuote,uint256 minDevOut,bytes32 salt,address creator,uint24 fee,uint24 builderFee)";
-const LAUNCH_ARGS = parseAbiParameters(`${PARAMS} p, address a1, address a2, uint256 w3, uint256 w4, address ruleSet, int24 startTick`);
-const LAUNCHED = parseAbiItem("event Launched(bytes32 indexed poolId, address indexed token, address indexed creator, address quote, uint256 supplySeeded, uint256 devBuyTokens, uint24 fee, uint24 builderFee)");
-const SAMPLE = "0x456a984bdfb9fa55d76fed8917f7e6517d04679176c31f250e095dd48dc78270" as Hex;
-
 try {
   console.log(`Fork of Elysium mainnet at block ${await pub.getBlockNumber()} (${useAnvil ? "anvil" : "Hardhat"})`);
 
   // ── 0. Setup: the router, our keeper, three markets ──
-  console.log("\n0 · CloakTradeRouter, our keeper in process, a Montra token and two new Ascend tokens");
+  console.log("\n0 · CloakTradeRouter, our keeper in process (for funding and cash-outs), a Montra token and two new Ascend tokens");
   const router = await deployRouter(C as never, pub);
   note(`router ${router}`);
   const keeper = createKeeper({ publicClient: pub, relayWallet: relayer as never, seatWallet: seater as never, apps: defaultApps(pub, [router]), hourlySpendWei: parseEther("50") });
-  const sentBy = new Map<Hex, string>();
+  // every relayed call is counted; with relayDown, the relay refuses everything (as if every relay were down)
+  let relayed = 0;
+  let relayDown = false;
   const submit = async (call: { kind: string; to: Address; data: Hex }) => {
-    const h = await keeper.submit(call, "alice");
-    sentBy.set(h, call.kind);
-    return h;
+    if (relayDown) throw new Error("relay unreachable");
+    relayed++;
+    return keeper.submit(call, "alice");
   };
-  const setup: TradeSetup = { router, keeper: { address: seater.account.address, tip: parseEther("0.0005") } };
 
-  const sample = await pub.getTransaction({ hash: SAMPLE });
-  const body = `0x${sample.input.slice(10)}` as Hex;
-  const dec = decodeAbiParameters(LAUNCH_ARGS, body) as unknown as [Record<string, unknown>, Address, Address, bigint, bigint, Address, number];
-  const headLen = (encodeAbiParameters(LAUNCH_ARGS, dec as never).length - 2) / 2;
-  const suffix = `0x${body.slice(2 + headLen * 2)}` as Hex;
-  async function ascendLaunch(name: string, quoteToken: Address, devBuy: bigint, startTick: number): Promise<Address> {
-    if (devBuy > 0n) {
-      await wait(await C.writeContract({ address: quoteToken, abi: WRAP, functionName: "deposit", value: devBuy } as never));
-      await wait(await C.writeContract({ address: quoteToken, abi: ERC20, functionName: "approve", args: [ASCEND.factory, devBuy] } as never));
-    }
-    const p = { ...dec[0], name, symbol: name.slice(0, 5).toUpperCase(), quote: quoteToken, devBuyQuote: devBuy, minDevOut: 0n, salt: keccak256(toHex(`${name}-${Date.now()}`)), creator: zeroAddress };
-    const data = concat([LAUNCH_SEL, encodeAbiParameters(LAUNCH_ARGS, [p, C.account.address, C.account.address, dec[3], dec[4], dec[5], startTick] as never), suffix]);
-    const rc = await wait(await C.sendTransaction({ to: ASCEND.factory, data, gas: 12_000_000n } as never));
-    const l = rc.logs.find((x) => x.address.toLowerCase() === ASCEND.launchpad && x.topics[0] === keccak256(toHex("Launched(bytes32,address,address,address,uint256,uint256,uint24,uint24)")))!;
-    return (decodeEventLog({ abi: [LAUNCHED], data: l.data, topics: l.topics }).args as { token: Address }).token;
+  // Ascend tokens made on the fork through our own launcher (projects/launch), from a plain funded wallet
+  const LD = await deployLauncher(C as never, pub, C.account.address, [{ name: "AscendPad", args: PAD_ARGS.AscendPad }]);
+  async function ascendToken(name: string, pairing: "HYPE" | "USDC", devBuy: bigint): Promise<Address> {
+    const l = ascendLaunch({ name, symbol: name.slice(0, 5).toUpperCase(), metadataURI: `ipfs://${name}`, pairing, devBuy });
+    const controller = privateKeyToAccount(generatePrivateKey()).address;
+    const salt = keccak256(toHex(`${name}-${Date.now()}`));
+    const box = (await pub.readContract({ address: LD.address, abi: LAUNCHER_ABI, functionName: "predictBox", args: [controller, C.account.address, salt] })) as Address;
+    const rc = await wait(await C.writeContract({ address: LD.address, abi: LAUNCHER_ABI, functionName: "launch", args: [0n, l.params(box), { controller, destination: C.account.address }, salt, C.account.address], value: l.value, gas: 12_000_000n } as never));
+    const ev = (parseEventLogs({ abi: LAUNCHER_ABI, logs: rc.logs }) as { eventName?: string; args: { token?: Address } }[]).find((e) => e.eventName === "Launched");
+    return ev!.args.token!;
   }
-  const hypeTok = await ascendLaunch("Trade Hype", ASCEND.whype, parseEther("1"), dec[6]);
-  const usdcTok = await ascendLaunch("Trade Usd", USDC, 0n, -400600);
+  const hypeTok = await ascendToken("Trade Hype", "HYPE", parseEther("1"));
+  const usdcTok = await ascendToken("Trade Usd", "USDC", 0n);
   const listed = (await montraTokens({ sort: "volume", limit: 1 }))[0] as { address?: Address; token?: Address };
   const montraTok = (listed.address ?? listed.token)!;
 
   // ── 1. Markets from the token alone ──
-  console.log("\n1 · Markets: found from the token address alone, quoted before any seat exists");
+  console.log("\n1 · Markets: found from the token address alone, quoted from the pools");
   const M: Market = await findMarket(pub, montraTok);
   const AH: Market = await findMarket(pub, hypeTok);
   const AU: Market = await findMarket(pub, usdcTok);
@@ -140,139 +130,150 @@ try {
   await rpc(`${NS}_setBalance`, [PANTHEON_POOL, toHex(parseEther("1"))]);
   const pool = createWalletClient({ chain, account: PANTHEON_POOL, transport: T });
   await wait(await pool.writeContract({ address: USDC, abi: ERC20, functionName: "transfer", args: [alice.account.address, 100_000_000n] } as never));
-  let saved: unknown[] = [];
-  const A = await GloamPrivate.unlock(alice as never, {
-    publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit, logChunk: 50_000n,
-    records: { load: () => saved as never, save: (x: unknown[]) => (saved = x) },
-  } as never);
+  const unlock = () => GloamPrivate.unlock(alice as never, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit, logChunk: 50_000n, records: { load: () => [] as never, save: () => {} } } as never);
+  const A = await unlock();
   const core = A.cores[0] as GloamCore;
   const privately = async (asset: Address) => (await core.sync(), core.ownNotes(asset).reduce((a: bigint, n: { amount: bigint }) => a + n.amount, 0n));
   await A.shieldHype(alice as never, parseEther("10"));
   await core.shield(alice as never, USDC, 100_000_000n);
   const aliceTxs = await pub.getTransactionCount({ address: alice.account.address });
+  const afterShields = await pub.getBlockNumber();
   check((await privately(HYPE)) === parseEther("10") && (await privately(USDC)) === 100_000_000n, `Alice holds 10 HYPE and 100 USDC privately (${aliceTxs} wallet transactions)`);
-  let nextIdx = 2000;
-  const viaReceive = async (): Promise<ReceiveRoute> => {
-    const n = nextIdx++;
-    return { address: await A.receiveAddress(n), collect: async () => { await A.collectReceived(n); await collectUsdc(A as never, n); } };
-  };
-  const tipsBefore = await pub.getBalance({ address: seater.account.address });
   const say = (s: string) => note(s);
+  const setup: TradeSetup = { router, owner: alice.account.address };
 
-  // ── 4. Montra: buy, half out, recovered on a new device, rolled over, the rest out ──
-  console.log(`\n4 · Montra ${M.symbol}: Alice buys with 1 HYPE privately`);
-  let h0 = await privately(HYPE);
-  const b1 = await buyPrivately(A as never, setup, M, { amount: parseEther("1") }, say);
-  let pos = b1.position;
-  check(b1.got > 0n, `a seat holds ${formatEther(b1.got)} ${M.symbol}`);
-  check(h0 - (await privately(HYPE)) === parseEther("1"), "exactly 1 HYPE left the private balance");
-  const buyTx = await pub.getTransaction({ hash: b1.txs.at(-1)! });
-  check(buyTx.from.toLowerCase() === seater.account.address.toLowerCase(), "the buy was sent by our keeper's seat wallet, signed by the seat's key");
-  const v1 = await positionView(pub, pos);
-  check(v1.tokens === b1.got && v1.worth > 0n, `the holding: ${formatEther(v1.tokens)} ${M.symbol}, worth ${formatEther(v1.worth)} HYPE now, private until ${new Date(v1.privateUntil * 1000).toISOString().slice(0, 10)}`);
+  // ── 4. The trading account ──
+  console.log("\n4 · Her trading account: made from her private account, the same on any device");
+  const ta = tradingAccount(A as never);
+  const A2 = await unlock();
+  check(tradingAccount(A2 as never).address === ta.address, `a second device derives the same account (${ta.address})`);
+  check(ta.address.toLowerCase() !== alice.account.address.toLowerCase(), "it isn't her wallet");
+  check(tradingAccount(A as never, 1).address !== ta.address, "account 1 would be a different address (kept for a later version)");
 
-  h0 = await privately(HYPE);
-  const s1 = await sellPrivately(A as never, setup, pos, { shareBps: 5000 }, say);
-  const h1 = await privately(HYPE);
-  check(s1.sold === b1.got / 2n && h1 > h0, `sold half (${formatEther(s1.sold)}): +${formatEther(h1 - h0)} HYPE private`);
-  check((await bal(M.token, pos.seat.account)) === b1.got - s1.sold, "the other half stays in the seat");
+  // ── 5. Funding ──
+  console.log("\n5 · Add funds: standard pieces from the private balance, a little HYPE for gas first");
+  const p1 = await planFunding(A as never, HYPE, parseEther("2.9"));
+  note(`2.9 HYPE plans as ${p1.pieces.map((x) => `${formatEther(x.amount)}${x.gas ? " (gas)" : ""}`).join(" + ")}; leaves the private balance: ${p1.cost.map((c) => formatEther(c.amount)).join(", ")} HYPE`);
+  check(p1.total === parseEther("2.9") && p1.gas === GAS_RESERVE && p1.pieces.length === 5, "2.9 HYPE in four standard pieces, plus a 0.02 HYPE gas piece first");
+  const p1b = await planFunding(A as never, HYPE, parseEther("2.95"));
+  check(p1b.total === parseEther("3"), `2.95 HYPE would round up to 3 (${p1b.pieces.filter((x) => !x.gas).map((x) => formatEther(x.amount)).join(" + ")}): never an odd-sized piece`);
+  await fundTradingAccount(A as never, p1, {}, say);
+  const b1 = await balancesOf(pub, ta.address);
+  check(b1.hype === parseEther("2.92"), `the account holds exactly what was added: ${formatEther(b1.hype)} HYPE`);
+  const again = await fundTradingAccount(A as never, p1, {}, say);
+  check(again.sent === 0, "running the same funding again sends nothing (every piece already arrived)");
+  const p2 = await planFunding(A as never, USDC, 40_000_000n);
+  check(p2.gas === 0n && p2.total === 40_000_000n, `40 USDC plans as ${p2.pieces.map((x) => formatUnits(x.amount, 6)).join(" + ")}, no gas piece (the account has HYPE)`);
+  await fundTradingAccount(A as never, p2, {}, say);
+  check((await balancesOf(pub, ta.address)).usdc === 40_000_000n, "the account holds 40 USDC");
 
-  // a new device: nothing saved, only the private account
-  const B = await GloamPrivate.unlock(alice as never, { publicClient: pub, chainId: ELYSIUM_MAINNET, ...privacyUnlockConfig(), submit, logChunk: 50_000n, records: { load: () => [] as never, save: () => {} } } as never);
-  const found = await recoverPositions(B as never, router, { logChunk: 5_000_000n });
-  const again = found.find((f) => f.seat.account.toLowerCase() === pos.seat.account.toLowerCase());
-  check(!!again && again.market.token.toLowerCase() === M.token.toLowerCase(), `a new device finds the holding from the chain alone (${found.length} trading seat${found.length === 1 ? "" : "s"} found)`);
+  // ── 6. Trading: one transaction, nothing relayed ──
+  console.log("\n6 · Trading from the account: no proof, no relay, no keeper");
+  const relayedBefore = relayed;
+  const nonce0 = await pub.getTransactionCount({ address: ta.address });
+  const tooMuch = await buyPrivately(A as never, setup, M, { amount: parseEther("50") }).then(() => null, (e) => e);
+  check(tooMuch instanceof NeedsFunds && (await pub.getTransactionCount({ address: ta.address })) === nonce0, `buying more than it holds says how much to add (${tooMuch instanceof NeedsFunds ? formatEther(tooMuch.short) : "?"} HYPE) and sends nothing`);
+  const qM = await quote(pub, router, M, "buy", parseEther("0.5"));
+  const moved = await buyPrivately(A as never, setup, M, { amount: parseEther("0.5"), quoted: { amountIn: parseEther("0.5"), out: qM * 2n } }).then(() => null, (e: Error) => e.message);
+  check(!!moved && /price moved/.test(moved) && (await pub.getTransactionCount({ address: ta.address })) === nonce0, "a price past the confirmed slippage is refused before anything is sent");
+  const own = await buyPrivately(A as never, setup, M, { amount: parseEther("0.1"), to: alice.account.address }).then(() => null, (e: Error) => e.message);
+  check(!!own && /link/.test(own), "sending a buy to her own wallet is refused");
+  const bm = await buyPrivately(A as never, setup, M, { amount: parseEther("0.5"), quoted: { amountIn: parseEther("0.5"), out: qM } }, say);
+  check(bm.got > 0n && (await bal(M.token, ta.address)) === bm.got && bm.txs.length === 1, `Montra: 0.5 HYPE bought ${formatEther(bm.got)} ${M.symbol} in one transaction`);
+  const ba1 = await buyPrivately(A as never, setup, AH, { amount: parseEther("0.5") }, say);
+  const ba2 = await buyPrivately(A as never, setup, AH, { amount: parseEther("0.3") }, say);
+  check((await bal(AH.token, ta.address)) === ba1.got + ba2.got, `Ascend WHYPE pair: two buys add up in one holding (${formatEther(ba1.got + ba2.got)} ${AH.symbol})`);
+  const bu = await buyPrivately(A as never, setup, AU, { amount: 15_000_000n }, say);
+  check(bu.got > 0n && (await balancesOf(pub, ta.address)).usdc === 25_000_000n, `Ascend USDC pair: 15 USDC bought ${formatEther(bu.got)} ${AU.symbol}`);
+  const allowance = (t: Address) => pub.readContract({ address: t, abi: parseAbi(["function allowance(address,address) view returns (uint256)"]), functionName: "allowance", args: [ta.address, router] });
+  check((await allowance(USDC)) === 0n, "the USDC approval was for that buy exactly: nothing left approved");
+  const cold = privateKeyToAccount(generatePrivateKey()).address;
+  const bc = await buyPrivately(A as never, setup, AH, { amount: parseEther("0.1"), to: cold }, say);
+  check((await bal(AH.token, cold)) === bc.got && bc.got > 0n, "a buy sent to another address lands there");
+  const hBefore = (await balancesOf(pub, ta.address)).hype;
+  const sm = await sellPrivately(A as never, setup, M, { shareBps: 5_000 }, say);
+  check(sm.sold === bm.got / 2n && (await bal(M.token, ta.address)) === bm.got - sm.sold, `sold half the ${M.symbol}: the other half stays`);
+  const sa = await sellPrivately(A as never, setup, AH, {}, say);
+  const hAfter = (await balancesOf(pub, ta.address)).hype;
+  check(sa.got > 0n && hAfter > hBefore && (await bal(AH.token, ta.address)) === 0n, `sold all the ${AH.symbol}: the proceeds stay in the account (+${formatEther(hAfter - hBefore)} HYPE)`);
+  check((await allowance(M.token)) === 0n && (await allowance(AH.token)) === 0n, "every sale approved exactly what it sold: no standing approvals");
+  check(relayed === relayedBefore, `no relayed call between funding and here (${relayed - relayedBefore})`);
 
-  const rolled = await rollOver(A as never, setup, again ?? pos, {}, say);
-  check((await bal(M.token, rolled.seat.account)) === b1.got - s1.sold && (await bal(M.token, pos.seat.account)) === 0n, "rolled over: the tokens moved to a new seat");
-  check(rolled.seat.key.exitAfter >= pos.seat.key.exitAfter, `the new seat is private until ${new Date(Number(rolled.seat.key.exitAfter) * 1000).toISOString().slice(0, 10)}`);
-  pos = rolled;
-  h0 = await privately(HYPE);
-  await sellPrivately(A as never, setup, pos, {}, say);
-  check((await bal(M.token, pos.seat.account)) === 0n && (await privately(HYPE)) > h0, `sold the rest: +${formatEther((await privately(HYPE)) - h0)} HYPE private`);
+  // ── 7. Every relay down ──
+  console.log("\n7 · Every relay down: a funded account still trades");
+  relayDown = true;
+  const bd = await buyPrivately(A as never, setup, M, { amount: parseEther("0.2") }, say).then((r) => r.got, () => 0n);
+  const sd = await sellPrivately(A as never, setup, M, {}, say).then((r) => r.got, () => 0n);
+  check(bd > 0n && sd > 0n && (await bal(M.token, ta.address)) === 0n, "bought and sold with the relay refusing everything");
+  relayDown = false;
 
-  // ── 5. Ascend, a WHYPE pair ──
-  console.log(`\n5 · Ascend ${AH.symbol} (WHYPE pair): buy with 2 HYPE, sell it all`);
-  h0 = await privately(HYPE);
-  const b2 = await buyPrivately(A as never, setup, AH, { amount: parseEther("2") }, say);
-  check(b2.got > 0n, `bought ${formatEther(b2.got)} ${AH.symbol}`);
-  await sellPrivately(A as never, setup, b2.position, {}, say);
-  const h2 = await privately(HYPE);
-  check((await bal(AH.token, b2.position.seat.account)) === 0n && h2 > h0 - parseEther("2"), `sold it all: ${formatEther(h2 - (h0 - parseEther("2")))} HYPE came back private`);
+  // ── 8. Sending safely ──
+  console.log("\n8 · Two trades at once, and a response that never comes back");
+  const n8 = await pub.getTransactionCount({ address: ta.address });
+  const [c1, c2] = await Promise.all([
+    buyPrivately(A as never, setup, AH, { amount: parseEther("0.1") }),
+    buyPrivately(A as never, setup, AH, { amount: parseEther("0.1") }),
+  ]);
+  check((await pub.getTransactionCount({ address: ta.address })) === n8 + 2 && (await bal(AH.token, ta.address)) === c1.got + c2.got, "two buys at once: one after the other, each sent once");
+  const lossy = { ...pub, sendRawTransaction: async (a: { serializedTransaction: Hex }) => (await pub.sendRawTransaction(a), Promise.reject(new Error("fetch failed: connection reset"))) } as PublicClient;
+  const n8b = await pub.getTransactionCount({ address: ta.address });
+  const r8 = await sendFrom(lossy, ta, { to: ta.address, value: 1n }).then((r) => r.status, (e: Error) => e.message);
+  check(r8 === "success" && (await pub.getTransactionCount({ address: ta.address })) === n8b + 1, "a send whose answer was lost is found on chain, not sent again");
 
-  // ── 6. Ascend, a USDC pair ──
-  console.log(`\n6 · Ascend ${AU.symbol} (USDC pair): buy with 40 private USDC, sell it all back to USDC`);
-  const u0 = await privately(USDC);
-  const b3 = await buyPrivately(A as never, setup, AU, { amount: 40_000_000n }, say);
-  check(b3.got > 0n && u0 - (await privately(USDC)) === 40_000_000n, `bought ${formatEther(b3.got)} ${AU.symbol}; exactly 40 USDC left the private balance`);
-  const s3 = await sellPrivately(A as never, setup, b3.position, {}, say);
-  const u1 = await privately(USDC);
-  check((await bal(AU.token, b3.position.seat.account)) === 0n && u1 > u0 - 40_000_000n, `sold it all: ${formatUnits(s3.got, 6)} USDC, ${formatUnits(u1 - (u0 - 40_000_000n), 6)} of it back private`);
-  check((await bal(USDC, b3.position.seat.account)) === 0n, "no USDC left in the seat");
+  // ── 9. A token someone else sends ──
+  console.log("\n9 · A junk token sent to the account is never listed");
+  const junk = await ascendToken("Junk Gift", "HYPE", parseEther("0.5"));
+  await wait(await C.writeContract({ address: junk, abi: ERC20, functionName: "transfer", args: [ta.address, await bal(junk, C.account.address)] } as never));
+  const bought = await tokensBought(pub, ta.address, [router], { fromBlock: afterShields });
+  check(!bought.map((x) => x.toLowerCase()).includes(junk.toLowerCase()) && (await bal(junk, ta.address)) > 0n, "it sits in the account, but only tokens our router sent are holdings");
 
-  // ── 6b. Send to an address of one's choice ──
-  console.log(`\n6b · Buy ${M.symbol} straight to an address Alice chose, then buy again and sell straight to another`);
-  const carol = privateKeyToAccount(generatePrivateKey()).address;
-  const dave = privateKeyToAccount(generatePrivateKey()).address;
-  const bt = await buyPrivately(A as never, setup, M, { amount: parseEther("0.3"), to: carol }, say);
-  check(bt.got > 0n && (await bal(M.token, carol)) === bt.got && (await bal(M.token, bt.position.seat.account)) === 0n, `the ${formatEther(bt.got)} ${M.symbol} went to Carol's address, none stayed in the seat`);
-  check((await pub.getBalance({ address: bt.position.seat.account })) === 0n, "the seat's change went back to the private balance");
-  const bs = await buyPrivately(A as never, setup, M, { amount: parseEther("0.3") }, say);
-  const ss = await sellPrivately(A as never, setup, bs.position, { to: dave }, say);
-  check(ss.got > 0n && (await pub.getBalance({ address: dave })) === ss.got && (await bal(M.token, bs.position.seat.account)) === 0n, `sold it all: ${formatEther(ss.got)} HYPE went straight to Dave's address`);
+  // ── 10. Cashing out ──
+  console.log("\n10 · Cash out: through the account's own receive address, into private notes");
+  const ph0 = await privately(HYPE), pu0 = await privately(USDC);
+  await cashOut(A as never, HYPE, { amount: parseEther("1") }, say);
+  await cashOut(A as never, USDC, {}, say);
+  const ph1 = await privately(HYPE), pu1 = await privately(USDC);
+  check(ph1 - ph0 === parseEther("1") && pu1 - pu0 === 25_000_000n, `1 HYPE and 25 USDC are back in the private balance (+${formatEther(ph1 - ph0)} HYPE, +${formatUnits(pu1 - pu0, 6)} USDC)`);
+  check((await balancesOf(pub, ta.address)).hype >= GAS_RESERVE, "the gas reserve stayed behind");
+  const tooFar = await cashOut(A as never, HYPE, { amount: (await balancesOf(pub, ta.address)).hype }).then(() => null, (e: Error) => e.message);
+  check(!!tooFar, "cashing out the gas reserve too needs 'everything'");
+  // a cash-out cut off half way: the USDC from a sale reaches the receive address, the device closes
+  const su = await sellPrivately(A as never, setup, AU, {}, say);
+  const home = await A.receiveAddress(ta.home);
+  await sendFrom(pub, ta, { to: USDC, data: encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [home, su.got] }) });
+  check((await bal(USDC, home)) === su.got, `a sale's ${formatUnits(su.got, 6)} USDC waits at the receive address (the device closed)`);
 
-  // ── 7. The keeper's rules ──
-  console.log("\n7 · What our keeper refuses");
-  const b4 = await buyPrivately(A as never, setup, M, { amount: parseEther("0.5") }, say);
-  const stray = await signSeatCall(core, b4.position.seat, { target: ASCEND.launchpad, data: encodeFunctionData({ abi: parseAbi(["function collect(bytes32)"]), functionName: "collect", args: [poolIdOf(AH.buy[0].key)] }) });
-  const r1 = await fails(keeper.relay({ to: b4.position.seat.bids, data: stray.tx }));
-  check(!!r1 && /go only to/.test(r1), `a trading seat calling another contract: "${r1}"`);
-  const appr = await signSeatCall(core, b4.position.seat, { target: M.token, data: encodeFunctionData({ abi: ERC20, functionName: "approve", args: [bob.account.address, 1n] }) });
-  const r2 = await fails(keeper.relay({ to: b4.position.seat.bids, data: appr.tx }));
-  check(!!r2 && /approval only/.test(r2), `an approval for anyone but the router: "${r2}"`);
-  const okCall = await signSeatCall(core, b4.position.seat, { target: router, data: swapCall(orderFor(M, "sell", 1n, { tip: parseEther("0.01"), tipTo: seater.account.address })).data });
-  const forged = (okCall.tx.slice(0, -130) + "11".repeat(65)) as Hex;
-  const r3 = await fails(keeper.relay({ to: b4.position.seat.bids, data: forged }));
-  check(!!r3 && /would fail/.test(r3), `a call with a bad signature fails the simulation, unsent: "${r3?.slice(0, 60)}"`);
-  const fakeKey = { ...b4.position.seat.key, auction: bob.account.address };
-  const fake = encodeFunctionData({ abi: parseAbi(["function ownerCall((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address target, uint256 value, bytes data, bytes signature)"]), functionName: "ownerCall", args: [fakeKey as never, router, 0n, "0x", "0x"] });
-  const r4 = await fails(keeper.relay({ to: b4.position.seat.bids, data: fake }));
-  check(!!r4 && /not a seat of an app/.test(r4), `a seat of an app the keeper doesn't serve: "${r4}"`);
-  // review fixes: a free "seat" made from someone's public nullifier, padded calls, oversized calls
-  const stolenKey = { ...b4.position.seat.key, ownerKey: bob.account.address };
-  const stolen = encodeFunctionData({ abi: parseAbi(["function ownerCall((bytes32 nullifier, uint256 amount, address auction, address ownerKey, address fallbackTo, uint256 exitAfter) k, address target, uint256 value, bytes data, bytes signature)"]), functionName: "ownerCall", args: [stolenKey as never, router, 0n, "0x", "0x"] });
-  const r5 = await fails(keeper.relay({ to: b4.position.seat.bids, data: stolen }));
-  check(!!r5 && /isn't funded/.test(r5), `a key of one's own on someone else's spent note (a free empty seat): "${r5}"`);
-  const padded = await signSeatCall(core, b4.position.seat, { target: M.token, data: (encodeFunctionData({ abi: ERC20, functionName: "transfer", args: [bob.account.address, 1n] }) + "00".repeat(64)) as Hex });
-  const r6 = await fails(keeper.relay({ to: b4.position.seat.bids, data: padded.tx }));
-  check(!!r6 && /go only to/.test(r6), `a transfer padded with extra data: "${r6}"`);
-  const huge = await signSeatCall(core, b4.position.seat, { target: router, data: (swapCall(orderFor(M, "sell", 1n, { tip: parseEther("0.01"), tipTo: seater.account.address })).data + "00".repeat(120_000)) as Hex });
-  const r7 = await fails(keeper.relay({ to: b4.position.seat.bids, data: huge.tx }));
-  check(!!r7 && /too large/.test(r7), `an ownerCall padded past one transaction (only finish may be sent in parts): "${r7}"`);
-  const st = keeper.stats().seats as { spentWei: bigint };
-  check(st.spentWei > 0n, `every send is charged, landed or not (seat part spent ${formatEther(st.spentWei)} HYPE this hour)`);
-  const tips = (await pub.getBalance({ address: seater.account.address })) - tipsBefore;
-  note(`the seat wallet's net over sections 4 to 7 (tips in, gas out): ${formatEther(tips)} HYPE`);
+  // ── 11. A new device ──
+  console.log("\n11 · A wiped device finds everything from the chain");
+  const B = await unlock();
+  const found = await recoverTrading(B as never, setup, { fromBlock: afterShields });
+  check(found.account === ta.address, "the same trading account");
+  check(found.balances.hype === (await balancesOf(pub, ta.address)).hype, `its balance: ${formatEther(found.balances.hype)} HYPE`);
+  const names = found.holdings.map((x) => `${x.market.symbol} ${formatEther(x.tokens)}`);
+  check(found.holdings.length === 1 && found.holdings[0].market.token.toLowerCase() === AH.token.toLowerCase(), `its one holding (${names.join(", ")}); sold-out tokens and the junk token aren't listed`);
+  check(found.waiting.some((w) => w.asset.toLowerCase() === USDC.toLowerCase() && w.amount === su.got), "the unfinished cash-out is found");
+  const pu2 = await privately(USDC);
+  const left = await finishCashOut(B as never, 0, say);
+  check(left.length === 0 && (await privately(USDC)) - pu2 === su.got, "finishing it moves the USDC into the private balance");
+  const fresh = (B.cores[0] as GloamCore);
+  const fs = await sellPrivately(B as never, setup, found.holdings[0].market, {}, say);
+  check(fs.got > 0n && (await bal(AH.token, ta.address)) === 0n, `the new device sells the holding (+${formatEther(fs.got)} HYPE in the account)`);
+  void fresh;
+  const ph3 = await privately(HYPE);
+  await cashOut(B as never, HYPE, { all: true }, say);
+  check((await privately(HYPE)) > ph3 && (await balancesOf(pub, ta.address)).hype < parseEther("0.0005"), "'everything' empties the account, gas reserve included");
 
-  // ── 8. A holding left past its timeout ──
-  console.log("\n8 · The last holding is left past its timeout: its tokens go to its rescue address, which only Alice's account can sign for");
-  const left = b4.position;
-  await rpc("evm_increaseTime", [Number(left.seat.key.exitAfter) - Math.floor(Date.now() / 1000) + 86_400 * 2]);
-  await rpc("evm_mine", []);
-  const { rescue } = await rescueAfterTimeout(A as never, left);
-  const rescued = await bal(M.token, rescue.address);
-  check(rescued === b4.got && rescue.address.toLowerCase() === left.seat.key.fallbackTo.toLowerCase(), `${formatEther(rescued)} ${M.symbol} at the rescue address, the seat's own fallback`);
-  check(rescueAccount(B.cores[0] as GloamCore, fallbackIndex(left.seat.key.nullifier)).address === rescue.address, "a new device derives the same rescue key");
-  const hR = await privately(HYPE);
-  const fr = await sellFromRescue(B as never, setup, left, {}, say);
-  check((await bal(M.token, rescue.address)) === 0n && (await privately(HYPE)) > hR, `sold from the rescue address by a new device: ${formatEther(fr.sold)} ${M.symbol}, +${formatEther((await privately(HYPE)) - hR)} HYPE private (after its gas cash out)`);
-
-  // ── 9. Alice's wallet ──
-  console.log("\n9 · Alice's wallet");
-  check((await pub.getTransactionCount({ address: alice.account.address })) === aliceTxs, "no transaction from Alice's wallet after her shields");
-  note(`calls our keeper sent for her: ${[...sentBy.values()].reduce((m, k) => m.set(k, (m.get(k) ?? 0) + 1), new Map<string, number>()).entries().toArray().map(([k, n]) => `${k} ${n}`).join(", ")}`);
-  note(`keeper: ${JSON.stringify(keeper.stats(), (_, v) => (typeof v === "bigint" ? formatEther(v) : v))}`);
-  void seatCall; void ROUTER_ABI;
+  // ── 12. Alice's wallet ──
+  console.log("\n12 · Alice's wallet");
+  check((await pub.getTransactionCount({ address: alice.account.address })) === aliceTxs, "no transaction from her wallet after her shields");
+  const me = alice.account.address.toLowerCase().slice(2);
+  let mentions = 0;
+  for (let n = afterShields + 1n; n <= (await pub.getBlockNumber()); n++) {
+    const blk = await pub.getBlock({ blockNumber: n, includeTransactions: true });
+    for (const tx of blk.transactions) if (tx.from.toLowerCase() === `0x${me}` || tx.to?.toLowerCase() === `0x${me}` || tx.input.toLowerCase().includes(me)) mentions++;
+  }
+  check(mentions === 0, "her address appears in no transaction since her shields: not as sender, receiver, or anywhere in the data");
+  note(`relayed calls in all: ${relayed} (funding pieces and cash-out shields only)`);
 } catch (e) {
   failures++;
   console.error(e);
