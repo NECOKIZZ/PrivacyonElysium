@@ -8,8 +8,12 @@
  *   trade    the account signs and sends CloakTradeRouter.swap itself: one transaction (two when the router has to be
  *            approved for the asset it pulls, always for that exact amount). No proof, keeper or tip per trade, so a
  *            funded account trades with every relay down. Sale proceeds stay in the account for the next trade.
- *   cash out the account pays its own receive address (TRADE_HOME_BASE + index), which shields what it gets into the
- *            private balance (collectReceived for HYPE, collectAsset for USDC and KNTQ).
+ *   cash out the account pays its own receive address (homeIndex: a hashed number, so it never shows which account
+ *            of how many it is), which shields what it gets into the private balance (collectReceived for HYPE,
+ *            collectAsset for USDC and KNTQ).
+ *   change   accounts are numbered 0, 1, 2, ... from the same seed. The current one is the highest used; a new one
+ *            becomes current when it is first funded. Nothing ever moves directly between two accounts: money goes
+ *            through the private balance, and tokens stay where they were bought until sold there.
  *
  * The main wallet never signs for, funds, or receives from the account on chain. What is public: the account, its
  * balance and every trade it makes, all linked to each other; the vault paying it; it paying a receive address. What
@@ -43,7 +47,7 @@ export interface TradeSetup {
   router: Address;
   /** Every router of ours, newest first (TRADE_ROUTERS by default; `router` is always included): holdings bought through any of them are found. */
   routers?: Address[];
-  /** Which trading account (0 unless a later version offers a fresh one). */
+  /** Which trading account (0, 1, 2, ...; findAccounts gives the current one). */
   index?: number;
   /** The connected wallet. Never touched on chain; only used to refuse sending a trade's output to it. */
   owner?: Address;
@@ -57,8 +61,16 @@ export const routersOf = (s: TradeSetup): Address[] => [...new Set([s.router, ..
 export const TRADE_ACCOUNT_DOMAIN = "cloak-trade-account-v1";
 /** HYPE the account keeps for gas. At ~0.5 gwei a trade costs ~0.0001-0.0005 HYPE, so this covers well over 100. */
 export const GAS_RESERVE = parseEther("0.02");
-/** Receive address `TRADE_HOME_BASE + index` takes the account's cash-outs (clear of every other range this app uses). */
-export const TRADE_HOME_BASE = 6_000_000_000;
+/** Domain of each account's home receive index. Fixed for good, like the account's own. */
+export const TRADE_HOME_DOMAIN = "cloak-trade-home-v1";
+/**
+ * Home receive indexes are 2^42 + a 40-bit hash: clear of every other range in use (10M to 1.01B, 2B, 4B to 5B, 2^40
+ * Montra terms, 2^41 to 2^41 + 2^40 launch routes). Hashed, because a receive index is public when it shields: plain
+ * numbers (base + index) would show whose second or third account a cash-out came from.
+ */
+export const TRADE_HOME_BASE = 2 ** 42;
+/** Suggest a new account after this many trades (and again after each as many more). */
+export const TRADES_BEFORE_NEW_ACCOUNT = 10;
 const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 
 /**
@@ -72,6 +84,13 @@ export function tradingKey(core: GloamCore, index = 0): Hex {
   return toHex((k % (SECP_N - 1n)) + 1n, { size: 32 });
 }
 
+/** The receive-address number trading account `index` cashes out through. */
+export function homeIndex(core: GloamCore, index = 0): number {
+  if (!Number.isInteger(index) || index < 0) throw new Error("A trading account's number is a whole number from 0.");
+  const h = BigInt(keccak256(encodeAbiParameters([{ type: "string" }, { type: "uint256" }, { type: "uint256" }], [TRADE_HOME_DOMAIN, core.keys.noteSeed, BigInt(index)])));
+  return TRADE_HOME_BASE + Number(h % 2n ** 40n);
+}
+
 export interface TradingAccount {
   index: number;
   address: Address;
@@ -82,8 +101,9 @@ export interface TradingAccount {
 }
 
 export function tradingAccount(acct: TradeAccount, index = 0): TradingAccount {
-  const signer = privateKeyToAccount(tradingKey(coreOf(acct), index));
-  return { index, address: signer.address, signer, home: TRADE_HOME_BASE + index };
+  const core = coreOf(acct);
+  const signer = privateKeyToAccount(tradingKey(core, index));
+  return { index, address: signer.address, signer, home: homeIndex(core, index) };
 }
 
 export interface Balances {
@@ -98,11 +118,18 @@ export async function balancesOf(pub: PublicClient, who: Address): Promise<Balan
 /** The account's balance of an asset it can pay with (HYPE, KNTQ, USDC). */
 export const balanceOf = (b: Balances, asset: Address) => (isHype(asset) ? b.hype : lc(asset) === lc(USDC) ? b.usdc : lc(asset) === lc(KNTQ) ? b.kntq : 0n);
 
-/** A trade's output may go elsewhere (a cold wallet, a fresh address), but never to zero, a router or the trader's own wallet. */
-function sendToOf(to: Address | undefined, s: TradeSetup, own: Address): Address | undefined {
-  if (!to || lc(to) === lc(own)) return undefined;
+/** How many of the owner's accounts past this one sendToOf also refuses (a new one may be started any time). */
+const OWN_LOOKAHEAD = 2;
+/**
+ * A trade's output may go elsewhere (a cold wallet, a fresh address), but never to zero, a router, the trader's own
+ * wallet, or another of their trading accounts (that would link the two accounts for good).
+ */
+function sendToOf(acct: TradeAccount, to: Address | undefined, s: TradeSetup, own: TradingAccount): Address | undefined {
+  if (!to || lc(to) === lc(own.address)) return undefined;
   if (BigInt(to) === 0n || routersOf(s).includes(lc(to) as Address)) throw new Error("That address can't receive a trade.");
   if (s.owner && lc(to) === lc(s.owner)) throw new Error("Sending it to your own wallet would link your wallet to your trading account for good.");
+  for (let i = 0; i <= own.index + OWN_LOOKAHEAD; i++)
+    if (lc(tradingAccount(acct, i).address) === lc(to)) throw new Error("That is another of your trading accounts. Sending to it would link the two for good. Cash out, then add funds to the other one instead.");
   return to;
 }
 
@@ -320,7 +347,7 @@ export async function buyPrivately(
   if (!(await vaultTakes(pub, m.pay))) throw new Error(`Gloam's vault doesn't take ${m.paySymbol} back right now, so ${m.symbol} can't be bought privately.`);
   if (p.amount <= 0n) throw new Error("Nothing to buy with.");
   const slip = slipOf(p.slippageBps);
-  const to = sendToOf(p.to, s, ta.address);
+  const to = sendToOf(acct, p.to, s, ta);
   const now = await quote(pub, s.router, m, "buy", p.amount);
   if (p.quoted) minOutFor(now, p.amount, slip, p.quoted);
   const quoted = p.quoted ?? { amountIn: p.amount, out: now };
@@ -362,7 +389,7 @@ export async function sellPrivately(
   if (!Number.isInteger(share) || share < 1 || share > 10_000) throw new Error("Sell between 0.01% and 100% of a holding.");
   if (!m.sell.length) throw new Error(`${m.symbol || "This token"} can't be traded right now: its market couldn't be read.`);
   const slip = slipOf(p.slippageBps);
-  const to = sendToOf(p.to, s, ta.address);
+  const to = sendToOf(acct, p.to, s, ta);
   const held = await tokenBalance(pub, m.token, ta.address);
   const sold = (held * BigInt(share)) / 10_000n;
   if (sold === 0n) throw new Error("Nothing to sell.");
@@ -444,7 +471,7 @@ async function waitingAt(pub: PublicClient, home: Address): Promise<Waiting[]> {
 export async function finishCashOut(acct: TradeAccount, index = 0, onStatus: Status = () => {}): Promise<Waiting[]> {
   const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
-  const n = TRADE_HOME_BASE + index;
+  const n = tradingAccount(acct, index).home;
   const home = await acct.receiveAddress(n);
   const waiting = await waitingAt(pub, home);
   if (!waiting.length) return [];
@@ -496,12 +523,12 @@ export async function tokensBought(pub: PublicClient, who: Address, routers: Add
 export async function recoverTrading(
   acct: TradeAccount,
   s: TradeSetup,
-  o: { fromBlock?: bigint; logChunk?: bigint } = {},
+  o: { fromBlock?: bigint; logChunk?: bigint; skipNotes?: boolean } = {},
 ): Promise<{ account: Address; balances: Balances; holdings: Holding[]; waiting: Waiting[] }> {
   const core = coreOf(acct);
   const pub = core.config.publicClient as PublicClient;
   const ta = tradingAccount(acct, s.index ?? 0);
-  await recoverNotes(acct, { logChunk: o.logChunk }).catch(() => 0);
+  if (!o.skipNotes) await recoverNotes(acct, { logChunk: o.logChunk }).catch(() => 0);
   const [balances, tokens, waiting] = await Promise.all([
     balancesOf(pub, ta.address),
     tokensBought(pub, ta.address, routersOf(s), o),
@@ -527,3 +554,90 @@ export async function holdingsFrom(pub: PublicClient, who: Address, tokens: Addr
 
 /** What a holding is worth now, in its pairing (0 when no quote can be had). */
 export const worthOf = (pub: PublicClient, h: Holding) => (h.tokens > 0n && h.market.sell.length ? quoteHops(pub, h.market.sell, h.tokens).catch(() => 0n) : Promise.resolve(0n));
+
+// ── more than one account ────────────────────────────────────────────────────────────────────────────────────────
+
+/** Has trading account `index` ever been used: sent anything, or held anything, or had a cash-out wait at its home. */
+export async function accountUsed(acct: TradeAccount, index: number): Promise<boolean> {
+  const core = coreOf(acct);
+  const pub = core.config.publicClient as PublicClient;
+  const ta = tradingAccount(acct, index);
+  const [nonce, b, w] = await Promise.all([
+    pub.getTransactionCount({ address: ta.address }),
+    balancesOf(pub, ta.address),
+    acct.receiveAddress(ta.home).then((h) => waitingAt(pub, h)),
+  ]);
+  return nonce > 0 || b.hype > 0n || b.usdc > 0n || b.kntq > 0n || w.length > 0;
+}
+
+/**
+ * The owner's trading accounts, from the chain alone: index 0, 1, 2, ... while used, plus one more checked past the
+ * first unused (a funding cut off before its first piece leaves no gap after it). `current` is the highest used (0
+ * when none is), the one new trades come from. `next` is the account "Start a new account" funds.
+ */
+export async function findAccounts(acct: TradeAccount, o: { lookahead?: number; max?: number } = {}): Promise<{ used: number[]; current: number; next: number }> {
+  const used: number[] = [];
+  const look = o.lookahead ?? 1;
+  for (let i = 0, misses = 0; i < (o.max ?? 1000) && misses <= look; i++) {
+    if (await accountUsed(acct, i)) (used.push(i), (misses = 0));
+    else misses++;
+  }
+  const current = used.length ? used[used.length - 1] : 0;
+  return { used, current, next: used.length ? current + 1 : 0 };
+}
+
+const SWAPPED_TOPIC = keccak256(toHex("Swapped(address,address,address,uint256,uint256,uint256,address)"));
+/** How many trades (router swaps) the account has made, from the routers' Swapped events (their caller is indexed). Approvals and cash-outs don't count. */
+export async function tradeCount(pub: PublicClient, who: Address, routers: Address[], o: { fromBlock?: bigint; logChunk?: bigint } = {}): Promise<number> {
+  const head = await pub.getBlockNumber();
+  const chunk = o.logChunk ?? 5_000_000n;
+  let n = 0;
+  for (let from = o.fromBlock ?? 0n; from <= head; from += chunk) {
+    const end = from + chunk - 1n > head ? head : from + chunk - 1n;
+    const logs = (await pub.request({ method: "eth_getLogs", params: [{ address: routers, topics: [SWAPPED_TOPIC, word(who)], fromBlock: toHex(from), toBlock: toHex(end) }] } as never)) as unknown[];
+    n += logs.length;
+  }
+  return n;
+}
+
+/** Whether to suggest a new account: after every TRADES_BEFORE_NEW_ACCOUNT trades not yet dismissed. Best when the account is empty. */
+export function suggestNewAccount(trades: number, dismissedAt = 0): boolean {
+  return trades >= TRADES_BEFORE_NEW_ACCOUNT && trades >= dismissedAt + TRADES_BEFORE_NEW_ACCOUNT;
+}
+
+export interface AccountView {
+  index: number;
+  account: Address;
+  balances: Balances;
+  holdings: Holding[];
+  waiting: Waiting[];
+  trades: number;
+  /** Holds nothing and nothing waits: an older account like this needs no attention. */
+  empty: boolean;
+}
+
+/**
+ * Every trading account of the owner, from the chain alone (any device, nothing stored): which is current, and for
+ * each used one its balances, holdings, unfinished cash-out and trade count. Notes a lost device never announced come
+ * back first, once.
+ */
+export async function recoverTradingAll(
+  acct: TradeAccount,
+  s: TradeSetup,
+  o: { fromBlock?: bigint; logChunk?: bigint } = {},
+): Promise<{ current: number; next: number; accounts: AccountView[] }> {
+  const pub = coreOf(acct).config.publicClient as PublicClient;
+  await recoverNotes(acct, { logChunk: o.logChunk }).catch(() => 0);
+  const { used, current, next } = await findAccounts(acct);
+  const indexes = used.length ? used : [0];
+  const accounts: AccountView[] = [];
+  for (const index of indexes) {
+    const r = await recoverTrading(acct, { ...s, index }, { ...o, skipNotes: true });
+    const trades = await tradeCount(pub, r.account, routersOf(s), o);
+    const b = r.balances;
+    const empty = !r.holdings.some((h) => h.tokens > 0n) && !r.waiting.length && b.usdc === 0n && b.kntq === 0n && b.hype < parseEther("0.0005");
+    accounts.push({ index, ...r, trades, empty });
+  }
+  return { current, next, accounts };
+}
+

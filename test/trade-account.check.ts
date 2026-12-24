@@ -6,7 +6,7 @@
  */
 import { parseEther } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { HYPE, KNTQ, USDC, TRADE_ACCOUNT_DOMAIN, TRADE_HOME_BASE, fundingPieces, tradingKey } from "../projects/trade/src/index.js";
+import { HYPE, KNTQ, USDC, TRADE_ACCOUNT_DOMAIN, TRADE_HOME_BASE, TRADE_HOME_DOMAIN, TRADES_BEFORE_NEW_ACCOUNT, fundingPieces, homeIndex, suggestNewAccount, tradingKey } from "../projects/trade/src/index.js";
 
 let failures = 0, checks = 0;
 const check = (ok: boolean, what: string) => (checks++, console.log(`  ${ok ? "PASS" : "FAIL"}  ${what}`), ok || failures++);
@@ -26,7 +26,17 @@ for (const [seed, i, key, address] of VECTORS) {
 check(tradingKey(core(0x1234n), 0) === tradingKey(core(0x1234n), 0), "the same seed always gives the same account (any device)");
 check(tradingKey(core(0x1234n), 0) !== tradingKey(core(0x1235n), 0), "another seed gives another account");
 check((() => { try { tradingKey(core(1n), -1); return false; } catch { return true; } })(), "a negative account number is refused");
-check(TRADE_HOME_BASE === 6_000_000_000, "cash-outs go home through receive address 6,000,000,000 + index");
+console.log("\nHome receive index (hashed, so it never shows which account of how many)");
+check(TRADE_HOME_DOMAIN === "cloak-trade-home-v1" && TRADE_HOME_BASE === 2 ** 42, "the domain is cloak-trade-home-v1, the base 2^42");
+const homes = [0, 1, 2].map((i) => homeIndex(core(0x1234n), i));
+check(homes[0] === 5396941154776 && homes[1] === 5297515439049 && homes[2] === 5464984538599, `seed 0x1234, accounts 0, 1, 2 → ${homes.join(", ")}`);
+check(homes.every((h) => h >= 2 ** 42 && h < 2 ** 42 + 2 ** 40 && Number.isSafeInteger(h)), "each in [2^42, 2^42 + 2^40), clear of launch routes (2^41 to 2^41 + 2^40)");
+check(Math.abs(homes[1] - homes[0]) > 1 && Math.abs(homes[2] - homes[1]) > 1, "not consecutive: the number gives nothing away");
+
+console.log("\nWhen to suggest a new account");
+check(TRADES_BEFORE_NEW_ACCOUNT === 10, "after 10 trades");
+check(!suggestNewAccount(9) && suggestNewAccount(10) && suggestNewAccount(14), "not at 9, yes at 10 and after");
+check(!suggestNewAccount(15, 12) && suggestNewAccount(22, 12), "dismissed at 12: quiet until 22");
 
 console.log("\nFunding pieces (standard sizes, at most four, rounded up)");
 const h = (x: string) => parseEther(x);

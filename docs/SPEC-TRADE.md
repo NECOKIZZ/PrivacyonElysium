@@ -5,8 +5,8 @@ them. Neither imports the other, so either can break without breaking the other.
 per-holding seats of 19 Dec with one lasting **trading account**.*
 
 Part A is the technical spec. Part B explains it in plain words, with examples and scenarios. Part C is recovery, in
-both forms. Part D is the keeper. Part E is what's done, how it is tested, and what's still to do. Part F is a
-proposal, not built: changing to a new trading account. `SPEC-LAUNCHPAD-REPO.md` is how to move this project, with
+both forms. Part D is the keeper. Part E is what's done, how it is tested, and what's still to do. Part F is
+changing to a new trading account. `SPEC-LAUNCHPAD-REPO.md` is how to move this project, with
 launching, to its own repository.
 
 ---
@@ -82,13 +82,17 @@ stopped at its price limit and the rest was refunded.
 reduced into secp256k1's range (`% (n - 1) + 1`). `noteSeed` is the private account's own secret (the one its notes
 come from), so the same wallet gives the same account on every device, and nothing else can. **This derivation is
 fixed for good**: once money sits in an account, changing it would lose the account. `test/trade-account.check.ts`
-pins three test vectors (seed `0x1234`, index 0 → `0x19dC…5De8`; index 1 → `0x07D0…7250`). Index 0 is the account;
-other indexes are kept for a later version (a second account).
+pins three test vectors (seed `0x1234`, index 0 → `0x19dC…5De8`; index 1 → `0x07D0…7250`). Index 0 is the first
+account; 1, 2, … are the ones the trader starts later (Part F).
 
 The key exists only in memory, made on unlock. Nothing is stored; there is nothing to back up.
 
-**Its home.** Each account has a receive address of the private account, `receiveAddress(6_000_000_000 + index)`,
-used only for its cash-outs. 6e9 is clear of every other range in use (10M to 1.01B, 2B, 4B to 5B, 2^40, 2^41).
+**Its home.** Each account has a receive address of the private account, used only for its cash-outs:
+`homeIndex(core, index) = 2^42 + (keccak256(abi.encode("cloak-trade-home-v1", noteSeed, uint256 index)) % 2^40)`.
+It is hashed because a receive index is public when it shields: plain numbers would show whose second or third
+account a cash-out came from. The range is clear of every other in use (10M to 1.01B, 2B, 4B to 5B, 2^40, 2^41 to
+2^41 + 2^40). **Fixed for good**, like the key. Vectors: seed `0x1234`, accounts 0, 1, 2 → 5396941154776,
+5297515439049, 5464984538599.
 
 ### A.5 The money path: vault → account → vault
 
@@ -160,7 +164,7 @@ the trading account. Spacing things out and round amounts help; nothing on chain
   several notes. If the vault is full, a cash-out waits at the home address until there is room ("Finish cash out").
   Nothing is lost.
 - Fee-on-transfer or rebasing tokens aren't supported (the router checks amounts exactly).
-- One account per wallet for now. A second account (to keep two strategies apart) is index 1, not built.
+- One account trades at a time (the current one). Older accounts only sell and cash out.
 
 ---
 
@@ -273,8 +277,8 @@ Each app's rule is checked per call, so a failure in one app's rule refuses only
 **Done (24 Dec 2026).** `projects/trade` split into markets and the account; the seat code removed from trading
 (seats stay in `projects/eloscape` for Eloscape and Pantheon); the screen rewritten; the router unchanged.
 
-**Tested on a fork of mainnet** (`npm run test:trade`, 48 checks; `npm run test:lost-device`, 24;
-`npm run test:trade:account`, 21 offline):
+**Tested on a fork of mainnet** (`npm run test:trade`, 60 checks; `npm run test:lost-device`, 24;
+`npm run test:trade:account`, 27 offline):
 - the key's test vectors; the same account on a second unlock; not the wallet;
 - funding in standard pieces with the gas piece, exact arrival, a rerun sends nothing;
 - buy and sell on Montra (HYPE), an Ascend WHYPE pair and an Ascend USDC pair, and a KNTQ-paired Montra token;
@@ -287,6 +291,9 @@ Each app's rule is checked per call, so a failure in one app's rule refuses only
 - cash out HYPE (reserve kept) and USDC, and "everything";
 - a wiped device finds the account, its balances, its holdings and an unfinished cash-out, finishes it, sells, and
   cashes out; the launch half (launches, fee boxes, first buys, launch addresses) still holds;
+- changing accounts (Part F, F.7): the trade count, the suggestion, the next account unused until funded, then
+  current on any device; a wiped device finds three accounts with the right one current, an older one's holding,
+  sold and cashed out there; sends to another of the owner's accounts refused; no transaction between two accounts;
 - the wallet appears in no transaction after its shields: not as sender, receiver, or anywhere in the data.
 
 **Still to do:**
@@ -294,14 +301,14 @@ Each app's rule is checked per call, so a failure in one app's rule refuses only
 - A live test with real money (Bob): fund, trade, cash out, then a new device.
 - Check that Cloak's relay serves the two calls the account needs (vault unshields to the account, receive-address
   shields). On the fork our keeper's copy of Cloak's relay code serves both.
-- Later: a second account (index 1); stops and limits that run while the trader is offline (`ROADMAP.md`).
+- Later: stops and limits that run while the trader is offline (`ROADMAP.md`).
 
 ---
 
-## Part F: changing the trading account (proposal, not built)
+## Part F: changing the trading account
 
-*Status: proposed 24 Dec 2026, for Bob to decide. Nothing in this part is built. F.3 must be decided before go-live,
-because it changes a derivation that can never change once money uses it.*
+*Built 24 Dec 2026, as Bob asked (suggest a new account after 10 trades). Code: `findAccounts`, `accountUsed`,
+`recoverTradingAll`, `tradeCount`, `suggestNewAccount`, `homeIndex` in `account.ts`; the screen in `TradePage.tsx`.*
 
 ### F.1 Why change accounts
 
@@ -322,28 +329,26 @@ Accounts are index 0, 1, 2, … of the same derivation (A.4). Nothing new is sto
   `tokensBought`), or money waits at its home address.
 - **Current** is the highest used index. A new account becomes current when it is first funded. Until then, nothing
   has changed on chain, and every device still shows the old one.
-- **Recovery** (`recoverTradingAll`, to build) checks index 0, 1, 2, … and stops at the first unused one. Gaps can't
+- **Recovery** (`recoverTradingAll`) checks index 0, 1, 2, … and stops at the first unused one. Gaps can't
   happen, because a new account is always the next index after the current one and only counts once funded. To be
   safe against a funding cut off before its first piece, it checks one index past the first unused.
 - **Older accounts** stay listed while they hold anything, with Sell and Cash out only. Buying is only from the
   current account. An older account that is empty drops off the screen; recovery still finds it.
 
-### F.3 The home receive address must not count accounts (decide before go-live)
+### F.3 The home receive address doesn't count accounts
 
-Today each account cashes out through receive address `6_000_000_000 + index` (A.4). A receive address's index is
-public when it shields, so with several accounts, 6,000,000,001 says "this person's second trading account", and the
-count of accounts per person shows. The launcher solved the same problem (`routeIndex`, SPEC-LAUNCH A.5).
-Proposal: `homeIndex(core, index) = 2^42 + (keccak256(abi.encode("cloak-trade-home-v1", noteSeed, index)) % 2^40)`,
-clear of 2^40 (Montra terms) and 2^41 to 2^41 + 2^40 (launch routes). Nothing is live, so this costs nothing now. After
-go-live it can never change.
+A receive address's index is public when it shields. With plain numbers (the first version used `6_000_000_000 +
+index`), 6,000,000,001 would say "this person's second trading account", and the number of accounts per person would
+show. So the home index is hashed (`homeIndex`, A.4), as the launcher's fee routes are (`SPEC-LAUNCH.md` A.5). Changed
+before go-live, so no money ever used the old numbers.
 
 ### F.4 How to change without linking the two accounts
 
 The two accounts must never touch on chain, and the money between them should not be traceable through the vault by
 amount and timing. Elysium's vault has a small crowd, so this matters more here than on a busy chain.
 
-1. **Never move anything directly** from the old account to the new one. `sendToOf` refuses every one of the owner's
-   own trading accounts (index 0 up to current + 1), not only the wallet.
+1. **Never move anything directly** from the old account to the new one. A buy or sale's `to` is refused when it is
+   any of the owner's own trading accounts (index 0 up to the sending account + 2), not only the wallet.
 2. **Tokens stay where they are.** They can't go through the vault (only HYPE, KNTQ, USDC can). The old account keeps
    its holdings and sells them there when the trader wants.
 3. **Money goes through the private balance.** Cash out from the old account, then later add funds to the new one in
@@ -365,9 +370,13 @@ amount and timing. Elysium's vault has a small crowd, so this matters more here 
 
 ### F.6 The screen
 
-- Trading balance header: "Trading account 2" (1-based), the address, and the trade count.
-- "Start a new account": a short sheet with the advice in F.4, then Add funds goes to the next index.
-- "Older accounts": one row each with what it holds, Sell and Cash out.
+- The trading balance header: "account 2" (1-based) and the trade count, with the account's address under it.
+- The suggestion (F.5), with "Not now" (remembered on the device per wallet and account, at that trade count) and
+  "Start a new account". The button alone also shows once an account has traded, for changing early.
+- "Start a new account": a short sheet with the advice in F.4, then Add funds goes to the next index. Until that
+  funding lands, nothing has changed and every other device still shows the old account.
+- "Older accounts": one row each with its money and holdings, Sell all per holding, Finish cash out when something
+  waits, and Cash out everything. Only accounts that still hold something are listed.
 - Copy rules as the rest of the page: no em dashes, colons or semicolons on screen.
 
 ### F.7 Checks to add when built

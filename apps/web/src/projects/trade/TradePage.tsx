@@ -9,11 +9,11 @@
  * touches nothing here.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { formatUnits, isAddress, parseUnits, type Address, type WalletClient } from "viem";
+import { formatUnits, isAddress, parseEther, parseUnits, type Address, type WalletClient } from "viem";
 import {
   GAS_RESERVE, HYPE, KNTQ, NeedsFunds, PAY_ASSETS, TRADE_ROUTER, USDC, balanceOf, balancesOf, buyPrivately, cashOut, findMarket, finishCashOut, fundTradingAccount,
-  planFunding, quote, quoteHops, recoverTrading, sellPrivately, tradingAccount, worthOf,
-  type Balances, type FundingPlan, type Holding, type Market, type TradeAccount, type TradeSetup, type Waiting,
+  planFunding, quote, quoteHops, recoverTradingAll, sellPrivately, suggestNewAccount, tradingAccount, worthOf,
+  type AccountView, type Balances, type FundingPlan, type Holding, type Market, type TradeAccount, type TradeSetup, type Waiting,
 } from "@privacy-for-elysium/trade";
 import { Footer, REPO, TopBar, go } from "../../pages/chrome";
 import { KEEPER_URL, RELAY_URL, connectWallet, publicClient, visible } from "../../wallet";
@@ -45,8 +45,18 @@ const seen = (w: string) => {
   }
 };
 
+/** Where the trader last dismissed the "start a new account" suggestion (trade count), per wallet and account. */
+const dismissKey = (w: string, i: number) => `pfe.trade.newaccount.dismissed.v1.${lc(w)}.${i}`;
+const dismissedAt = (w: string, i: number) => {
+  try {
+    return Number(localStorage.getItem(dismissKey(w, i)) ?? "0") || 0;
+  } catch {
+    return 0;
+  }
+};
+
 type Row = Holding & { worth: bigint };
-type Sheet = "" | "fund" | "cashout" | "shield" | "withdraw";
+type Sheet = "" | "fund" | "cashout" | "shield" | "withdraw" | "newaccount";
 
 export function TradePage() {
   const [wallet, setWallet] = useState<WalletClient | null>(null);
@@ -64,6 +74,12 @@ export function TradePage() {
   const [sheetAmt, setSheetAmt] = useState("");
   const [outTo, setOutTo] = useState("");
   const [plan, setPlan] = useState<FundingPlan | null>(null);
+  // every account of this wallet, from the chain; `fresh` is a new account being started (it counts once funded)
+  const [current, setCurrent] = useState(0);
+  const [nextIdx, setNextIdx] = useState(0);
+  const [fresh, setFresh] = useState<number | null>(null);
+  const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const [hideHint, setHideHint] = useState(0);
 
   // the market
   const [tokenIn, setTokenIn] = useState(() => new URLSearchParams(window.location.search).get("token") ?? "");
@@ -75,8 +91,11 @@ export function TradePage() {
   const [short_, setShort] = useState<NeedsFunds | null>(null);
 
   const acct = p ? (p.priv as unknown as TradeAccount) : null;
-  const setup = useMemo<TradeSetup | null>(() => (p && ROUTER ? { router: ROUTER, owner: p.address as Address } : null), [p]);
-  const ta = useMemo(() => (acct ? tradingAccount(acct) : null), [acct]);
+  const active = fresh ?? current;
+  const setup = useMemo<TradeSetup | null>(() => (p && ROUTER ? { router: ROUTER, owner: p.address as Address, index: active } : null), [p, active]);
+  const ta = useMemo(() => (acct ? tradingAccount(acct, active) : null), [acct, active]);
+  const view = accounts.find((a) => a.index === active);
+  const older = accounts.filter((a) => a.index !== active && !a.empty);
 
   // find the token's market as its address is typed, Montra first, then Ascend
   useEffect(() => {
@@ -128,14 +147,20 @@ export function TradePage() {
     return () => clearInterval(t);
   }, [refresh]);
 
-  // holdings and an unfinished cash-out, always from the chain (a new device sees the same)
+  // every account, its holdings and any unfinished cash-out, always from the chain (a new device sees the same)
   const findAll = useCallback(async () => {
     if (!acct || !setup) return;
-    const r = await recoverTrading(acct, setup);
-    setAcctBal(r.balances);
-    setWaiting(r.waiting);
-    setRows(await Promise.all(r.holdings.map(async (h) => ({ ...h, worth: await worthOf(publicClient, h) }))));
-  }, [acct, setup]);
+    const r = await recoverTradingAll(acct, setup);
+    setCurrent(r.current);
+    setNextIdx(r.next);
+    setAccounts(r.accounts);
+    // a new account that got funded is now the current one
+    setFresh((f) => (f !== null && f <= r.current ? null : f));
+    const mine = r.accounts.find((a) => a.index === (fresh ?? r.current));
+    setAcctBal(mine?.balances ?? null);
+    setWaiting(mine?.waiting ?? []);
+    setRows(await Promise.all((mine?.holdings ?? []).map(async (h) => ({ ...h, worth: await worthOf(publicClient, h) }))));
+  }, [acct, setup, fresh]);
   useEffect(() => {
     findAll().catch((e) => console.warn("holdings:", e));
   }, [findAll]);
@@ -167,7 +192,9 @@ export function TradePage() {
       setStatus("");
       if (!seen(u.address)) setWarn(true);
     });
-  const disconnect = () => (setP(null), setWallet(null), setPriv(null), setAcctBal(null), setRows([]), setWaiting([]), setSheet(""), setPlan(null));
+  const disconnect = () => (
+    setP(null), setWallet(null), setPriv(null), setAcctBal(null), setRows([]), setWaiting([]), setSheet(""), setPlan(null), setAccounts([]), setFresh(null), setCurrent(0)
+  );
   const okWarning = () => {
     try {
       localStorage.setItem(seenKey(p!.address), "1");
@@ -216,16 +243,43 @@ export function TradePage() {
   const doCashOut = (a: Address, all: boolean) =>
     run(`Cashing out ${assetOf(a).symbol}`, async () => {
       const x = assetOf(a);
-      const r = await cashOut(acct!, a, all ? { all: true } : { amount: parseUnits(sheetAmt || "0", x.decimals) }, setStatus);
+      const r = await cashOut(acct!, a, all ? { all: true, index: active } : { amount: parseUnits(sheetAmt || "0", x.decimals), index: active }, setStatus);
       setSheet("");
       setSheetAmt("");
       setStatus(`${amt(r.sent, x.decimals)} ${x.symbol} is back in your private balance.`);
     });
-  const finish = () =>
+  const finish = (index = active) =>
     run("Finishing the cash out", async () => {
-      const left = await finishCashOut(acct!, 0, setStatus);
+      const left = await finishCashOut(acct!, index, setStatus);
       setStatus(left.length ? "Part of it is still waiting. Try again in a little while." : "Done. It's in your private balance.");
     });
+  // older accounts: sell what they still hold, and cash everything out (never into the new account)
+  const sellOld = (a: AccountView, h: Holding) =>
+    run(`Selling ${h.market.symbol} from account ${a.index + 1}`, async () => {
+      const r = await sellPrivately(acct!, { ...setup!, index: a.index }, h.market, { slippageBps: slip * 100 }, setStatus);
+      setStatus(`Sold for ${amt(r.got, h.market.payDecimals)} ${h.market.paySymbol}. Cash it out to your private balance next.`);
+    });
+  const cashOutOld = (a: AccountView) =>
+    run(`Cashing out account ${a.index + 1}`, async () => {
+      for (const x of ASSETS.filter((x) => x.addr !== HYPE)) if (balanceOf(a.balances, x.addr) > 0n) await cashOut(acct!, x.addr, { all: true, index: a.index }, setStatus);
+      if (a.balances.hype > parseEther("0.0005")) await cashOut(acct!, HYPE, { all: true, index: a.index }, setStatus);
+      setStatus(`Account ${a.index + 1} is cashed out to your private balance.`);
+    });
+  const startNew = () => {
+    setFresh(nextIdx);
+    setAcctBal(null);
+    setRows([]);
+    setWaiting([]);
+    setPlan(null);
+    setSheet("fund");
+    setStatus(`Account ${nextIdx + 1} is ready. It starts once you add funds.`);
+  };
+  const dismissHint = () => {
+    try {
+      localStorage.setItem(dismissKey(p!.address, active), String(view?.trades ?? 0));
+    } catch {}
+    setHideHint((n) => n + 1);
+  };
   const shield = () =>
     run(`Shielding ${assetOf(asset).symbol}`, async () => {
       const a = assetOf(asset);
@@ -366,7 +420,10 @@ export function TradePage() {
 
         <div>
           <div className="panel">
-            <div className="muted small">Trading balance</div>
+            <div className="kv">
+              <span className="muted small">Trading balance{ready ? ` · account ${active + 1}` : ""}{fresh !== null ? " (new)" : ""}</span>
+              <span className="muted small">{view ? `${view.trades} trade${view.trades === 1 ? "" : "s"}` : ""}</span>
+            </div>
             <div style={{ display: "grid", gap: 4, marginTop: 6 }} data-testid="trading-balance">
               {ASSETS.map((a) => (
                 <div key={a.addr} className="kv">
@@ -415,10 +472,43 @@ export function TradePage() {
                 )}
               </div>
             )}
+            {ready && fresh === null && view && suggestNewAccount(view.trades, dismissedAt(p!.address, active)) && hideHint >= 0 && (
+              <div className="col" style={{ marginTop: 10, gap: 6 }} data-testid="new-account-hint">
+                <span className="small">
+                  This account has made {view.trades} trades. Starting a new account keeps your older trades separate from new ones.
+                  {view.empty ? " It's empty now, the best moment to change." : ""}
+                </span>
+                <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                  <button className="btn small" disabled={busy} onClick={dismissHint}>Not now</button>
+                  <button className="btn small primary" disabled={busy} onClick={() => setSheet("newaccount")}>Start a new account</button>
+                </div>
+              </div>
+            )}
+            {ready && fresh === null && view && view.trades > 0 && !suggestNewAccount(view.trades, dismissedAt(p!.address, active)) && (
+              <div className="row" style={{ marginTop: 8, justifyContent: "flex-end" }}>
+                <button className="btn small" disabled={busy} onClick={() => setSheet(sheet === "newaccount" ? "" : "newaccount")}>Start a new account</button>
+              </div>
+            )}
+            {ready && sheet === "newaccount" && (
+              <div className="sheet col" data-testid="new-account-sheet">
+                <p className="small" style={{ margin: 0 }}>
+                  A new account starts with no history. Nothing moves straight from this account to the new one, because that would link
+                  them. Tokens you hold stay here until you sell them. Cash out here, and add funds to the new account later.
+                </p>
+                <p className="muted small" style={{ margin: 0 }}>
+                  Waiting a while, and adding a different round amount, keeps your two accounts apart. Adding funds costs Gloam's 0.5% again,
+                  plus a little HYPE for gas.
+                </p>
+                <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                  <button className="btn small" onClick={() => setSheet("")}>Cancel</button>
+                  <button className="btn small primary" disabled={busy} onClick={startNew}>Start account {nextIdx + 1}</button>
+                </div>
+              </div>
+            )}
             {ready && waiting.length > 0 && (
               <div className="row" style={{ marginTop: 10, justifyContent: "space-between", gap: 8 }}>
                 <span className="small">A cash out of {waiting.map((w) => `${amt(w.amount, assetOf(w.asset).decimals)} ${assetOf(w.asset).symbol}`).join(" and ")} didn't finish.</span>
-                <button className="btn small primary" disabled={busy} onClick={finish}>Finish cash out</button>
+                <button className="btn small primary" disabled={busy} onClick={() => finish()}>Finish cash out</button>
               </div>
             )}
           </div>
@@ -441,6 +531,39 @@ export function TradePage() {
               </div>
             ))}
           </div>
+
+          {ready && older.length > 0 && (
+            <div className="panel" data-testid="older-accounts">
+              <h2 style={{ marginTop: 0 }}>Older accounts</h2>
+              <p className="muted small" style={{ marginTop: 0 }}>Sell what's left and cash out. New trades come from account {active + 1}.</p>
+              {older.map((a) => (
+                <div key={a.index} style={{ borderTop: "1px solid var(--line)", paddingTop: 10, marginTop: 10 }}>
+                  <div className="kv">
+                    <span><b style={{ color: "var(--text)" }}>Account {a.index + 1}</b> <span className="muted small">{a.trades} trades</span></span>
+                    <span className="small">
+                      {ASSETS.filter((x) => balanceOf(a.balances, x.addr) > 0n).map((x) => `${amt(balanceOf(a.balances, x.addr), x.decimals)} ${x.symbol}`).join(" and ") || "No money"}
+                    </span>
+                  </div>
+                  {a.holdings.filter((h) => h.tokens > 0n).map((h) => (
+                    <div key={h.market.token} className="kv small" style={{ marginTop: 6 }}>
+                      <span>{amt(h.tokens, h.market.decimals)} {h.market.symbol}</span>
+                      <button className="btn small" disabled={busy || !h.known} onClick={() => sellOld(a, h)}>Sell all</button>
+                    </div>
+                  ))}
+                  <div className="row" style={{ justifyContent: "flex-end", gap: 6, marginTop: 8 }}>
+                    {a.waiting.length > 0 && <button className="btn small primary" disabled={busy} onClick={() => finish(a.index)}>Finish cash out</button>}
+                    <button
+                      className="btn small"
+                      disabled={busy || (a.balances.hype <= parseEther("0.0005") && a.balances.usdc === 0n && a.balances.kntq === 0n)}
+                      onClick={() => cashOutOld(a)}
+                    >
+                      Cash out everything
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="panel">
             <div className="muted small">Private balance</div>
@@ -487,7 +610,8 @@ export function TradePage() {
           <li><b>Buy and sell</b> in one transaction each. What you buy and what sales bring stay in your trading balance.</li>
           <li><b>Cash out</b> whenever you like. It goes back into your private balance.</li>
           <li><b>If a cash out stops half way,</b> "Finish cash out" completes it.</li>
-          <li><b>New device?</b> Connect with the same wallet. Your trading account and holdings are found again from the chain.</li>
+          <li><b>New account.</b> After a while, start a fresh trading account with no history. The old one keeps its tokens until you sell them there.</li>
+          <li><b>New device?</b> Connect with the same wallet. Your trading accounts and holdings are found again from the chain.</li>
         </ol>
         <p className="muted small">
           Launching is separate. <a href="/montra" onClick={(e) => go(e, "/montra")}>Launch on Montra privately</a>.

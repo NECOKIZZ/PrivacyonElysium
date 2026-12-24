@@ -19,7 +19,7 @@ import { montraTokens } from "../projects/montra/src/index.js";
 import { PANTHEON_POOL } from "../projects/pantheon/src/index.js";
 import {
   ASCEND, GAS_RESERVE, NeedsFunds, USDC, balancesOf, buyPrivately, cashOut, deployRouter, findMarket, finishCashOut, fundTradingAccount, isHype, orderFor, planFunding,
-  quote, quoteHops, recoverTrading, sellPrivately, sendFrom, simulateOrder, swapCall, tokensBought, tradingAccount, type Market, type TradeSetup,
+  quote, quoteHops, recoverTrading, recoverTradingAll, findAccounts, suggestNewAccount, tradeCount, sellPrivately, sendFrom, simulateOrder, swapCall, tokensBought, tradingAccount, type Market, type TradeSetup,
 } from "../projects/trade/src/index.js";
 import { LAUNCHER_ABI, PAD_ARGS, ascendLaunch, deployLauncher } from "../projects/launch/src/index.js";
 import { createKeeper } from "../services/keeper/src/keeper.js";
@@ -263,8 +263,53 @@ try {
   await cashOut(B as never, HYPE, { all: true }, say);
   check((await privately(HYPE)) > ph3 && (await balancesOf(pub, ta.address)).hype < parseEther("0.0005"), "'everything' empties the account, gas reserve included");
 
-  // ── 12. Alice's wallet ──
-  console.log("\n12 · Alice's wallet");
+  // ── 12. A new trading account ──
+  console.log("\n12 · Changing accounts: numbered, found from the chain, never touching each other");
+  const trades0 = await tradeCount(pub, ta.address, [router], { fromBlock: afterShields });
+  check(trades0 === 13 && suggestNewAccount(trades0), `account 0 made ${trades0} trades (approvals and cash-outs don't count): a new account is suggested`);
+  const f0 = await findAccounts(B as never);
+  check(f0.current === 0 && f0.next === 1 && f0.used.join() === "0", "account 0 is current; the next one would be account 1, unused until funded");
+  const ta1 = tradingAccount(B as never, 1), ta2 = tradingAccount(B as never, 2);
+  check(ta1.home !== ta.home && Math.abs(ta1.home - ta.home) > 1 && ta1.home >= 2 ** 42, "each account's home receive number is hashed: it doesn't say which account it is");
+  await fundTradingAccount(B as never, await planFunding(B as never, HYPE, parseEther("1"), 1), {}, say);
+  const C2 = await unlock();
+  const f1 = await findAccounts(C2 as never);
+  check(f1.current === 1 && f1.used.join() === "0,1", "once funded, account 1 is current on any device (found from the chain)");
+  const s1: TradeSetup = { ...setup, index: 1 };
+  const k1 = await buyPrivately(C2 as never, s1, AH, { amount: parseEther("0.3") }, say);
+  check(k1.got > 0n && (await bal(AH.token, ta1.address)) === k1.got && (await bal(AH.token, ta.address)) === 0n, `account 1 trades on its own (${formatEther(k1.got)} ${AH.symbol}); account 0 is untouched`);
+  const toOld = await buyPrivately(C2 as never, s1, AH, { amount: parseEther("0.1"), to: ta.address }).then(() => null, (e: Error) => e.message);
+  const toNext = await sellPrivately(C2 as never, s1, AH, { to: ta2.address }).then(() => null, (e: Error) => e.message);
+  check(!!toOld && /trading accounts/.test(toOld) && !!toNext && /trading accounts/.test(toNext), "a buy or sale sent to another of her trading accounts (older or next) is refused");
+  // she starts account 2 and leaves account 1 holding its token
+  await fundTradingAccount(C2 as never, await planFunding(C2 as never, HYPE, parseEther("0.5"), 2), {}, say);
+  const D = await unlock();
+  const all = await recoverTradingAll(D as never, setup, { fromBlock: afterShields });
+  const a1 = all.accounts.find((a) => a.index === 1);
+  check(all.current === 2 && all.accounts.map((a) => a.index).join() === "0,1,2", `a wiped device finds accounts 0, 1 and 2, and 2 is current`);
+  check(all.accounts[0].empty && all.accounts[0].trades === 13, "account 0: empty, 13 trades");
+  check(!!a1 && !a1.empty && a1.holdings.length === 1 && a1.holdings[0].tokens === k1.got && a1.trades === 1, `account 1: still holds its ${AH.symbol}, 1 trade`);
+  const oldSale = await sellPrivately(D as never, { ...setup, index: 1 }, a1!.holdings[0].market, {}, say);
+  const ph4 = await privately(HYPE);
+  await cashOut(D as never, HYPE, { all: true, index: 1 }, say);
+  check(oldSale.got > 0n && (await privately(HYPE)) > ph4 && (await bal(AH.token, ta1.address)) === 0n, "the older account sells there and cashes out into the private balance, never into the new account");
+  const again2 = await recoverTradingAll(D as never, setup, { fromBlock: afterShields });
+  check(again2.current === 2 && again2.accounts.find((a) => a.index === 1)!.empty, "account 1 is now empty; account 2 stays current");
+  const mine = [ta, ta1, ta2].map((x) => x.address.toLowerCase());
+  let between = 0;
+  for (let n = afterShields + 1n; n <= (await pub.getBlockNumber()); n++) {
+    const blk = await pub.getBlock({ blockNumber: n, includeTransactions: true });
+    for (const tx of blk.transactions) {
+      const from = mine.indexOf(tx.from.toLowerCase());
+      if (from < 0) continue;
+      const others = mine.filter((_, i) => i !== from);
+      if ((tx.to && others.includes(tx.to.toLowerCase())) || others.some((o) => tx.input.toLowerCase().includes(o.slice(2)))) between++;
+    }
+  }
+  check(between === 0, "no transaction from one of her trading accounts names another: not as receiver, nor in the data");
+
+  // ── 13. Alice's wallet ──
+  console.log("\n13 · Alice's wallet");
   check((await pub.getTransactionCount({ address: alice.account.address })) === aliceTxs, "no transaction from her wallet after her shields");
   const me = alice.account.address.toLowerCase().slice(2);
   let mentions = 0;

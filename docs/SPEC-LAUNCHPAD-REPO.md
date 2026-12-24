@@ -61,7 +61,7 @@ Read with: `SPEC-LAUNCH.md` (how launching works), `SPEC-TRADE.md` (how trading 
 | Build scripts | `scripts/build-launch.mjs`, `scripts/build-trade.mjs` | solc 0.8.28 from Hardhat's cache, or `SOLC=` a path. |
 | Fork config | `test/hardhat.fork.config.ts` | Forks mainnet; `FORK_URL` overrides the RPC. Uses anvil if installed. |
 | Launch tests | `test/launcher-v2.fork.ts` (53 checks, port 8611), `test/launch-client.fork.ts` (29, 8612), `test/launch-note.fork.ts` (32, 8614) | Move as they are. |
-| Trade tests | `test/trade.fork.ts` (48, 8600), `test/trade-account.check.ts` (21, offline) | Move as they are. |
+| Trade tests | `test/trade.fork.ts` (60, 8600), `test/trade-account.check.ts` (27, offline) | Move as they are. |
 | Lost device | `test/lost-device.fork.ts` (24, 8601) | Its **launch half uses the old Montra-only launcher** in `projects/montra`. In the new repo, rewrite that half on `projects/launch` (`launchPrivate` on Montra and Ascend, `recoverLaunches`, `claimFees`), so the new repo doesn't carry the old launcher. The trading half moves as it is. |
 | Trade screen | `apps/web/src/projects/trade/TradePage.tsx` | Uses the site's chrome (`pages/chrome`), wallet (`wallet.ts`) and private-account unlock (`privacy.ts`). Copy those three or replace them. |
 | Launch screen | none yet | Still to build on the new client (`SPEC-LAUNCH.md` Part D). Build it in the new repo. |
@@ -139,10 +139,10 @@ users' money stays on chain but nobody can find or spend it. Copy them byte for 
 | Box controller k | tag `"cloak-launch-controller-v2"` | `launch/src/index.ts` (`boxController`) |
 | Fee receive index | `2^41 + (hash("cloak-launch-route-v2", seed, k, j) % 2^40)` | `launch/src/index.ts` (`routeIndex`) |
 | Trading account i | `keccak256(abi.encode("cloak-trade-account-v1", seed, uint256 i)) % (n-1) + 1` | `trade/src/account.ts` (`tradingKey`), vectors in `test/trade-account.check.ts` |
-| Trading home receive index | `6_000_000_000 + i` today. **Proposed: hashed, decide before go-live** (`SPEC-TRADE.md` F.3) | `trade/src/account.ts` (`TRADE_HOME_BASE`) |
+| Trading home receive index | `2^42 + (keccak256(abi.encode("cloak-trade-home-v1", seed, uint256 i)) % 2^40)`, vectors in `test/trade-account.check.ts` | `trade/src/account.ts` (`homeIndex`) |
 | Derived notes | `deriveNotes` | `eloscape/src/notes.ts` |
 | One-transaction launch escrows | CREATE2 from `CloakNoteEscrow`'s creation code and the launch | `contracts/CloakNoteEscrow.sol`: recompile to the **same bytecode** (section 7, check 1), or pending escrows can't be opened |
-| Receive index ranges in use by other apps | 10M to 1.01B (fallback), 2B (Montra fees), 4B to 5B, 2^40 (Montra terms), 2^41 to 2^41+2^40 (launch routes), 6B (trading homes) | keep new ones clear of all of these |
+| Receive index ranges in use by other apps | 10M to 1.01B (fallback), 2B (Montra fees), 4B to 5B, 2^40 (Montra terms), 2^41 to 2^41+2^40 (launch routes), 2^42 to 2^42+2^40 (trading homes) | keep new ones clear of all of these |
 
 Add a test vector for every derivation not yet pinned (launch address, controller, route index) **before** the move,
 in this repo, so the new repo can prove it computes the same.
@@ -175,7 +175,7 @@ All in the new repo, on a fork of mainnet:
 
 1. `build:launch` and `build:trade` give **the same bytecode** as `contracts.json` and `router.json` here (compare the
    files). Same bytecode means the same contracts, already tested.
-2. Every test of 2.3 passes with the same check counts (53, 29, 32, 48, 21, and lost device rewritten on the new
+2. Every test of 2.3 passes with the same check counts (53, 29, 32, 60, 27, and lost device rewritten on the new
    launcher).
 3. The derivation vectors of section 5 match this repo's.
 4. A launch and a trade made with this repo's code on a fork are found by the new repo's recovery, and the other way
@@ -196,7 +196,7 @@ All in the new repo, on a fork of mainnet:
 
 ## 9. Order of work
 
-1. In this repo: add the missing derivation vectors (section 5). Decide F.3 (hashed trading home index).
+1. In this repo: add the missing derivation vectors (section 5).
 2. Create the new repo (Bob creates it; it starts private).
 3. Copy section 2's files and the shared names of section 3 into the layout of section 6. Fix imports only.
 4. Rewrite lost device's launch half on the new launcher.
