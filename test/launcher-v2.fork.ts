@@ -22,6 +22,7 @@ import { ELYSIUM_MAINNET, ELYSIUM_RPC, PRIVACY } from "../projects/eloscape/src/
 import { ABI as MONTRA, builderSuffix, launchParams, launchRows, montraAddresses, tokenInfo } from "../projects/montra/src/index.js";
 import { ascendMarket, deployRouter, orderFor, swapCall, type Market } from "../projects/trade/src/index.js";
 import build from "../projects/launch/src/contracts.json";
+import { ASCEND as PAD_ASCEND } from "../projects/launch/src/pads/ascend.js";
 
 const C = build as unknown as Record<string, { abi: Abi; bytecode: Hex }>;
 const MONTRA_REGISTRY = "0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7" as Address;
@@ -238,7 +239,8 @@ try {
   console.log("\n4. Private launches on Ascend (WHYPE with a first buy, USDC)");
   const sample = await pub.getTransaction({ hash: ASCEND.sampleTx });
   const body = `0x${sample.input.slice(10)}` as Hex;
-  const [p0, , , w3, w4, ruleSet, startTick] = decodeAbiParameters(ASCEND_ARGS, body) as unknown as [Record<string, unknown>, Address, Address, bigint, bigint, Address, number];
+  // the sample gives the factory's fixed arguments; the opening tick is the one the product sends today (Ascend moves it)
+  const [p0, , , w3, w4, ruleSet] = decodeAbiParameters(ASCEND_ARGS, body) as unknown as [Record<string, unknown>, Address, Address, bigint, bigint, Address, number];
   const headLen = (encodeAbiParameters(ASCEND_ARGS, decodeAbiParameters(ASCEND_ARGS, body) as never).length - 2) / 2;
   const aSuffix = `0x${body.slice(2 + headLen * 2)}` as Hex;
   const ascendParams = (quote: Address, devBuy: bigint, tick: number) =>
@@ -258,7 +260,7 @@ try {
     await wait(await bob.sendTransaction({ to: router, data: c.data, value: c.value, gas: 3_000_000n }));
   }
   const a1 = await creator();
-  const al = await launch(a1, 1, ascendParams(ASCEND.whype, parseEther("1"), startTick), parseEther("1.3"));
+  const al = await launch(a1, 1, ascendParams(ASCEND.whype, parseEther("1"), PAD_ASCEND.startTick.whype), parseEther("1.3"));
   check(al.padId === 1n && (await bal(al.token, a1.dev.account.address)) > 0n, "Ascend: launched, and the first buy's tokens went to the sender");
   await padsKeepNothing(al.token, "Ascend WHYPE");
   await trade(await ascendMarket(pub, al.token), parseEther("20"));

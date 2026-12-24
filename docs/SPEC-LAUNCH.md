@@ -50,6 +50,13 @@ Every launchpad gets an adapter (`ICloakPad`) that keeps the same rules:
 | Ascend | EscrowFactory (`0x63f6…4d19`) | WHYPE, USDC | WHYPE pairing only (the pad wraps it) | WHYPE (the box unwraps it to HYPE) or USDC | launchpad `collect`, then the creator escrow's `claim` |
 | Kalos | factory `0x1331…Bad62E`, this chain only | HYPE, USDC | HYPE pairing only | the pairing | hook `claim` for the box's slot |
 
+**Ascend's opening tick.** Ascend's factory takes only the opening tick its own site sends, and refuses any other
+with error `0x18a64f93`. Ascend can change it. By 24 Dec 2026 the WHYPE tick had moved from -166000 to -166600, so
+HYPE-paired Ascend launches failed until `ASCEND.startTick` in `projects/launch/src/pads/ascend.ts` was updated (the
+USDC tick, -400600, is unchanged). The pad contract takes the tick from the launch's params, so a change needs only
+the client, never a new pad. If the error comes back, read the tick from Ascend's latest launch (word 6 of its
+factory call) and update that constant.
+
 **Listing (the only admin power).** Pads are added and never removed or changed. A pad can't reach a box made before
 it (each box keeps the pad it was made with). The launcher starts **closed**: nobody can launch, and the admin adds
 pads at once (Montra and Ascend at deployment). `deployLauncher` lists them, checks the list, and only then calls

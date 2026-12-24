@@ -16,8 +16,12 @@ export const ASCEND = {
   w3: 0n,
   w4: 1n,
   fee: 20_000,
-  /** The opening tick for each pairing (Ascend's site). */
-  startTick: { whype: -166_000, usdc: -400_600 },
+  /**
+   * The opening tick for each pairing, as Ascend's site sends it. Ascend's factory refuses any other (error 0x18a64f93),
+   * and Ascend can change it: the WHYPE tick moved from -166000 to -166600 by Dec 2026. If Ascend launches start
+   * failing with that error, read the tick from Ascend's latest launch (word 6 of its factory call) and update here.
+   */
+  startTick: { whype: -166_600, usdc: -400_600 },
 };
 
 const PARAMS = "(string name,string symbol,address quote,uint256 devBuyQuote,uint256 minDevOut,bytes32 salt,address creator,uint24 fee,uint24 builderFee)";
