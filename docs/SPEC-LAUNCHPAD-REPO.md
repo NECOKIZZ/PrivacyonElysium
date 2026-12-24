@@ -60,7 +60,7 @@ Read with: `SPEC-LAUNCH.md` (how launching works), `SPEC-TRADE.md` (how trading 
 |---|---|---|
 | Build scripts | `scripts/build-launch.mjs`, `scripts/build-trade.mjs` | solc 0.8.28 from Hardhat's cache, or `SOLC=` a path. |
 | Fork config | `test/hardhat.fork.config.ts` | Forks mainnet; `FORK_URL` overrides the RPC. Uses anvil if installed. |
-| Launch tests | `test/launcher-v2.fork.ts` (53 checks, port 8611), `test/launch-client.fork.ts` (29, 8612), `test/launch-note.fork.ts` (32, 8614) | Move as they are. |
+| Launch tests | `test/launcher-v2.fork.ts` (53 checks, port 8611), `test/launch-client.fork.ts` (30, 8612), `test/launch-note.fork.ts` (32, 8614) | Move as they are. |
 | Trade tests | `test/trade.fork.ts` (60, 8600), `test/trade-account.check.ts` (27, offline) | Move as they are. |
 | Lost device | `test/lost-device.fork.ts` (24, 8601) | Its **launch half uses the old Montra-only launcher** in `projects/montra`. In the new repo, rewrite that half on `projects/launch` (`launchPrivate` on Montra and Ascend, `recoverLaunches`, `claimFees`), so the new repo doesn't carry the old launcher. The trading half moves as it is. |
 | Trade screen | `apps/web/src/projects/trade/TradePage.tsx` | Uses the site's chrome (`pages/chrome`), wallet (`wallet.ts`) and private-account unlock (`privacy.ts`). Copy those three or replace them. |
@@ -175,7 +175,7 @@ All in the new repo, on a fork of mainnet:
 
 1. `build:launch` and `build:trade` give **the same bytecode** as `contracts.json` and `router.json` here (compare the
    files). Same bytecode means the same contracts, already tested.
-2. Every test of 2.3 passes with the same check counts (53, 29, 32, 60, 27, and lost device rewritten on the new
+2. Every test of 2.3 passes with the same check counts (53, 30, 32, 60, 27, and lost device rewritten on the new
    launcher).
 3. The derivation vectors of section 5 match this repo's.
 4. A launch and a trade made with this repo's code on a fork are found by the new repo's recovery, and the other way

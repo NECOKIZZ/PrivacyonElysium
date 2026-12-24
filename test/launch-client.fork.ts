@@ -163,8 +163,10 @@ try {
   const usdcFloat = await tok(USDC, PRIVACY.gloamVault as Address);
   await wait(await vaultW.writeContract({ address: USDC, abi: ERC20, functionName: "transfer", args: [bob.account.address, usdcFloat / 2n] } as never));
   await rpc(`${NS}_stopImpersonatingAccount`, [PRIVACY.gloamVault]);
-  const a2 = await launchPrivate(core, A as never, L, ascendLaunch({ name: "Alice USD", symbol: "AUSD", metadataURI: "ipfs://alice-usd", pairing: "USDC", devBuy: 0n }), 2, step);
-  check(a2.feeAsset === USDC, "Ascend USDC: launched, fees in USDC");
+  const a2 = await launchPrivate(core, A as never, L, ascendLaunch({ name: "Alice USD", symbol: "AUSD", metadataURI: "ipfs://alice-usd", pairing: "USDC", devBuy: 0n, fee: 50_000 }), 2, step);
+  check(a2.feeAsset === USDC, "Ascend USDC: launched with a 5% creator fee, fees in USDC");
+  const feeRefused = (fee: number) => { try { ascendLaunch({ name: "X", symbol: "XX", metadataURI: "", pairing: "HYPE", devBuy: 0n, fee }); return false; } catch { return true; } };
+  check(feeRefused(0) && feeRefused(5_000) && feeRefused(100_001) && !feeRefused(10_000) && !feeRefused(100_000), "Ascend's creator fee is refused below 1% or above 10%, before anything is sent");
   await trade(await ascendMarket(pub, a2.token), usdcFloat / 2n, USDC);
   await claimInto(a2, "Ascend USDC");
 

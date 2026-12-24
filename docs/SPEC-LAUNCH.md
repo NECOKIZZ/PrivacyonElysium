@@ -50,6 +50,10 @@ Every launchpad gets an adapter (`ICloakPad`) that keeps the same rules:
 | Ascend | EscrowFactory (`0x63f6…4d19`) | WHYPE, USDC | WHYPE pairing only (the pad wraps it) | WHYPE (the box unwraps it to HYPE) or USDC | launchpad `collect`, then the creator escrow's `claim` |
 | Kalos | factory `0x1331…Bad62E`, this chain only | HYPE, USDC | HYPE pairing only | the pairing | hook `claim` for the box's slot |
 
+**Ascend's creator fee.** The creator picks 1% to 10% on every buy and sell (`fee` in pips, 10_000 = 1%), fixed at
+launch, 1% by default as on Ascend's site. Ascend's own share (0.65% at first) is inside it. Ascend's factory refuses
+less than 1%, including 0 (read by eth_call, Dec 2026), so `ascendLaunch` refuses it before anything is sent.
+
 **Ascend's opening tick.** Ascend's factory takes only the opening tick its own site sends, and refuses any other
 with error `0x18a64f93`. Ascend can change it. By 24 Dec 2026 the WHYPE tick had moved from -166000 to -166600, so
 HYPE-paired Ascend launches failed until `ASCEND.startTick` in `projects/launch/src/pads/ascend.ts` was updated (the

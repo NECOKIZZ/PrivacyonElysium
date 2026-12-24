@@ -301,6 +301,10 @@ Each app's rule is checked per call, so a failure in one app's rule refuses only
 - A live test with real money (Bob): fund, trade, cash out, then a new device.
 - Check that Cloak's relay serves the two calls the account needs (vault unshields to the account, receive-address
   shields). On the fork our keeper's copy of Cloak's relay code serves both.
+- Later, as traction grows (Bob, 24 Dec 2026: "we will increase the scope of private trading as we go"): more
+  markets than Montra and Ascend, e.g. Kalos tokens, Eleos (eleos.fun, listed by Agora; first check whether its taxed
+  tokens tax inside the transfer, which the router can't trade), or any Uniswap v4 pool paired with HYPE, USDC or KNTQ
+  (the router already takes any pool; only `findMarket` would change).
 - Later: stops and limits that run while the trader is offline (`ROADMAP.md`).
 
 ---

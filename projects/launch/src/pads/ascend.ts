@@ -15,7 +15,10 @@ export const ASCEND = {
   ruleSet: "0xA9a627729D04576D8f79E3279bd17429C7794712" as Address,
   w3: 0n,
   w4: 1n,
-  fee: 20_000,
+  /** The creator fee Ascend's site starts at: 1% (in pips, 10_000 = 1%). */
+  fee: 10_000,
+  /** Ascend's factory takes a creator fee of 1% to 10% (it refuses less, including 0). Read by eth_call, Dec 2026. */
+  feeRange: { min: 10_000, max: 100_000 },
   /**
    * The opening tick for each pairing, as Ascend's site sends it. Ascend's factory refuses any other (error 0x18a64f93),
    * and Ascend can change it: the WHYPE tick moved from -166000 to -166600 by Dec 2026. If Ascend launches start
@@ -40,17 +43,24 @@ export interface AscendInput {
   pairing: "HYPE" | "USDC";
   /** HYPE spent on the first buy (HYPE pairing only). */
   devBuy: bigint;
+  /**
+   * The creator fee on every buy and sell, in pips (10_000 = 1%), 1% to 10%, fixed at launch. Ascend's own share is
+   * inside it. 1% when not given, as on Ascend's site.
+   */
+  fee?: number;
 }
 
 export function ascendLaunch(p: AscendInput): PadLaunch {
   const hype = p.pairing === "HYPE";
   if (!hype && p.devBuy > 0n) throw new Error("A first buy at launch needs a HYPE pairing; buy it privately right after the launch instead.");
   const quote = hype ? ASCEND.whype : ASCEND.usdc;
+  const fee = p.fee ?? ASCEND.fee;
+  if (!Number.isInteger(fee) || fee < ASCEND.feeRange.min || fee > ASCEND.feeRange.max) throw new Error("Ascend's creator fee is 1% to 10%.");
   return {
     pad: "Ascend",
     params: (_box: Address) =>
       encodeAbiParameters(ASCEND_PARAMS, [
-        { name: p.name, symbol: p.symbol, quote, devBuyQuote: p.devBuy, minDevOut: 0n, salt: `0x${"0".repeat(64)}`, creator: zeroAddress, fee: ASCEND.fee, builderFee: 0 },
+        { name: p.name, symbol: p.symbol, quote, devBuyQuote: p.devBuy, minDevOut: 0n, salt: `0x${"0".repeat(64)}`, creator: zeroAddress, fee, builderFee: 0 },
         ASCEND.w3, ASCEND.w4, ASCEND.ruleSet, hype ? ASCEND.startTick.whype : ASCEND.startTick.usdc, ascendMetadata(p.metadataURI),
       ]),
     value: hype ? p.devBuy : 0n,
