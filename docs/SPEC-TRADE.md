@@ -5,7 +5,9 @@ them. Neither imports the other, so either can break without breaking the other.
 per-holding seats of 19 Dec with one lasting **trading account**.*
 
 Part A is the technical spec. Part B explains it in plain words, with examples and scenarios. Part C is recovery, in
-both forms. Part D is the keeper. Part E is what's done, how it is tested, and what's still to do.
+both forms. Part D is the keeper. Part E is what's done, how it is tested, and what's still to do. Part F is a
+proposal, not built: changing to a new trading account. `SPEC-LAUNCHPAD-REPO.md` is how to move this project, with
+launching, to its own repository.
 
 ---
 
@@ -293,3 +295,88 @@ Each app's rule is checked per call, so a failure in one app's rule refuses only
 - Check that Cloak's relay serves the two calls the account needs (vault unshields to the account, receive-address
   shields). On the fork our keeper's copy of Cloak's relay code serves both.
 - Later: a second account (index 1); stops and limits that run while the trader is offline (`ROADMAP.md`).
+
+---
+
+## Part F: changing the trading account (proposal, not built)
+
+*Status: proposed 24 Dec 2026, for Bob to decide. Nothing in this part is built. F.3 must be decided before go-live,
+because it changes a derivation that can never change once money uses it.*
+
+### F.1 Why change accounts
+
+Inside one account every trade is linked to every other: that is the stated trade-off (A.6). The risk isn't the
+number of trades by itself. It is that the account builds up a **profile** (its history, its sizes, its habits), and
+one mistake anywhere (funding right after a shield with the same amount, sending a buy to an exchange deposit
+address, a public post) ties the whole profile to a person. Changing accounts limits what one mistake reveals to that
+account's history.
+
+Changing does **not** make trades inside an account less linkable, and done carelessly it links the two accounts
+(F.4). So it is advice, never forced.
+
+### F.2 Accounts are numbered, and recovery already finds them
+
+Accounts are index 0, 1, 2, … of the same derivation (A.4). Nothing new is stored:
+
+- **Used** means the account has sent a transaction (`nonce > 0`) or holds anything (HYPE, USDC, KNTQ, or a token from
+  `tokensBought`), or money waits at its home address.
+- **Current** is the highest used index. A new account becomes current when it is first funded. Until then, nothing
+  has changed on chain, and every device still shows the old one.
+- **Recovery** (`recoverTradingAll`, to build) checks index 0, 1, 2, … and stops at the first unused one. Gaps can't
+  happen, because a new account is always the next index after the current one and only counts once funded. To be
+  safe against a funding cut off before its first piece, it checks one index past the first unused.
+- **Older accounts** stay listed while they hold anything, with Sell and Cash out only. Buying is only from the
+  current account. An older account that is empty drops off the screen; recovery still finds it.
+
+### F.3 The home receive address must not count accounts (decide before go-live)
+
+Today each account cashes out through receive address `6_000_000_000 + index` (A.4). A receive address's index is
+public when it shields, so with several accounts, 6,000,000,001 says "this person's second trading account", and the
+count of accounts per person shows. The launcher solved the same problem (`routeIndex`, SPEC-LAUNCH A.5).
+Proposal: `homeIndex(core, index) = 2^42 + (keccak256(abi.encode("cloak-trade-home-v1", noteSeed, index)) % 2^40)`,
+clear of 2^40 (Montra terms) and 2^41 to 2^41 + 2^40 (launch routes). Nothing is live, so this costs nothing now. After
+go-live it can never change.
+
+### F.4 How to change without linking the two accounts
+
+The two accounts must never touch on chain, and the money between them should not be traceable through the vault by
+amount and timing. Elysium's vault has a small crowd, so this matters more here than on a busy chain.
+
+1. **Never move anything directly** from the old account to the new one. `sendToOf` refuses every one of the owner's
+   own trading accounts (index 0 up to current + 1), not only the wallet.
+2. **Tokens stay where they are.** They can't go through the vault (only HYPE, KNTQ, USDC can). The old account keeps
+   its holdings and sells them there when the trader wants.
+3. **Money goes through the private balance.** Cash out from the old account, then later add funds to the new one in
+   standard pieces. The screen suggests **not** adding the same amount right after cashing out, and says why:
+   "Waiting a while, and adding a different round amount, keeps your two accounts apart."
+4. **Cost.** Moving money costs Gloam's 0.5% exit fee again on what is added, plus a new 0.02 HYPE gas piece. That is
+   why the advice isn't too frequent.
+
+### F.5 When to suggest it
+
+- **Count trades, not transactions.** Swaps by the account, from the router's `Swapped` event (its `caller` is
+  indexed, so this is one log query). Approvals and cash-outs don't count.
+- **Suggest after 10 trades**, as Bob proposed, as a quiet line on the trading balance: "This account has made 12
+  trades. Starting a new account keeps your older trades separate from new ones." with a "Start a new account"
+  button. Dismissible. It shows again after 10 more trades.
+- **Best moment: when the account is empty.** Right after "Cash out everything" with no holdings left, the suggestion
+  becomes the default next step, because changing then costs nothing extra and leaves no old account to look after.
+- **Never in the middle of a trade or a funding.**
+
+### F.6 The screen
+
+- Trading balance header: "Trading account 2" (1-based), the address, and the trade count.
+- "Start a new account": a short sheet with the advice in F.4, then Add funds goes to the next index.
+- "Older accounts": one row each with what it holds, Sell and Cash out.
+- Copy rules as the rest of the page: no em dashes, colons or semicolons on screen.
+
+### F.7 Checks to add when built
+
+- The next index is derived, not stored. A new device with only the wallet finds every account, the current one,
+  each one's holdings, and an unfinished cash-out on any of them.
+- A funded index 1 becomes current on every device. An unfunded "new account" changes nothing.
+- A buy or sale `to` any of the owner's trading accounts is refused.
+- No transaction ever goes between two of the owner's trading accounts.
+- The trade count matches the swaps.
+- Home indexes are hashed: no two accounts' home indexes are consecutive or reveal the account number.
+
