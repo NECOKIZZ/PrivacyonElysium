@@ -10,26 +10,15 @@
   "scripts": {
     "dev": "npm run dev -w apps/web",
     "build": "npm run build -w apps/web && rm -rf dist && cp -r apps/web/dist dist",
-    "typecheck": "tsc -p projects/eloscape --noEmit && tsc -p projects/montra --noEmit && tsc -p projects/pantheon --noEmit && tsc -p projects/activity --noEmit && tsc -p projects/hyperflow --noEmit && tsc -p projects/trade --noEmit && tsc -p services/keeper --noEmit",
+    "typecheck": "tsc -p projects/eloscape --noEmit && tsc -p projects/pantheon --noEmit && tsc -p projects/activity --noEmit && tsc -p projects/hyperflow --noEmit && tsc -p services/keeper --noEmit",
     "test:fork": "NODE_USE_ENV_PROXY=1 tsx test/eloscape.fork.ts",
     "test:ui": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui.fork.ts",
     "test:pantheon": "NODE_USE_ENV_PROXY=1 tsx test/pantheon.fork.ts",
     "test:ui:pantheon": "mkdir -p test/shots && NODE_USE_ENV_PROXY=1 NODE_PATH=$(npm root -g) tsx test/ui-pantheon.fork.ts",
     "test:pantheon:stress": "NODE_USE_ENV_PROXY=1 tsx test/pantheon-stress.fork.ts",
     "test:hyperflow": "NODE_USE_ENV_PROXY=1 tsx test/hyperflow.fork.ts",
-    "test:montra:launcher": "NODE_USE_ENV_PROXY=1 tsx test/montra-launcher.fork.ts",
-    "build:launcher": "node scripts/build-feebox.mjs",
-    "test:ascend:probe": "NODE_USE_ENV_PROXY=1 tsx test/ascend-probe.fork.ts",
-    "build:trade": "node scripts/build-trade.mjs",
-    "build:launch": "node scripts/build-launch.mjs",
-    "test:launch": "NODE_USE_ENV_PROXY=1 tsx test/launcher-v2.fork.ts",
-    "test:launch:client": "NODE_USE_ENV_PROXY=1 tsx test/launch-client.fork.ts",
-    "test:launch:note": "NODE_USE_ENV_PROXY=1 tsx test/launch-note.fork.ts",
     "test:keeper-http": "tsx test/keeper-http.check.ts",
-    "test:trade": "NODE_USE_ENV_PROXY=1 tsx test/trade.fork.ts",
-    "test:trade:account": "tsx test/trade-account.check.ts",
-    "keeper": "npm start -w services/keeper",
-    "test:lost-device": "NODE_USE_ENV_PROXY=1 tsx test/lost-device.fork.ts"
+    "keeper": "npm start -w services/keeper"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

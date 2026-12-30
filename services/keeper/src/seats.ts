@@ -1,7 +1,7 @@
 /**
  * Our own rules for seat calls: the calls a seat (a one-time account in Cloak's escrow, CloakGloamBids) makes for one
  * of our apps, sent and paid for by our keeper. Cloak's relay serves bid accounts on Cloak's own sales only; seats
- * opened by an unshield for Eloscape, Pantheon or trading are ours to send, so this is where they're checked.
+ * opened by an unshield for Eloscape or Pantheon are ours to send, so this is where they're checked.
  *
  * A call is sent only when all of these hold:
  *  - it's one of the escrow's owner-signed or timeout calls: ownerCall, finish, exit, exitAfterTimeout;
@@ -12,9 +12,9 @@
  *    the keeper back (plain HYPE to the keeper's own address). A call to anything but the app's contracts (a token's
  *    transfer or approve) gets a small gas cap, so a contract of an attacker's own can't run long on our gas;
  *  - exits name at most a few tokens;
- *  - a call into an app that pays its own way (trading: tipOf) is that app's paying call, and tips the keeper at
- *    least what it costs to send (gas × price, measured just before sending), so nobody can spend the keeper's gas
- *    on trades;
+ *  - a call into an app that pays its own way (tipOf; none does today) is that app's paying call, and tips the keeper
+ *    at least what it costs to send (gas × price, measured just before sending), so nobody can spend the keeper's gas
+ *    on it;
  *  - it passes a simulation (again just before it's sent), and stays under a gas cap; only `finish` (which carries
  *    proofs) may be sent in parts;
  *  - the seat hasn't used up its calls for the day, the caller its share of the hour (failed sends included, with a
@@ -22,13 +22,6 @@
  * Every send is charged at what it really cost, whether it landed or reverted.
  * The escrow checks the owner's signature itself; a made-up key or a bad signature fails the simulation and costs
  * nothing. Sends go one at a time from the seat wallet (its own nonce line).
- *
- * The same wallet, rules and budget also send our launchers' one-transaction launches (CloakLauncher.launchFromNote):
- * a private note pays the launch, through a one-time escrow. Sent only when the call tips this keeper at least what it
- * costs in full (writing its proofs in parts, then the call itself, at today's price), and it passes a simulation (a
- * made-up proof or signature fails there, free), again just before the call itself. A launch whose note was taken out
- * alone is the same call on its refund path, which pays the tip too.
- * The exit (a one-time key's signed way out) is small and sent the same way.
  */
 import { decodeFunctionData, encodeFunctionData, keccak256, pad, parseAbi, parseEther, toFunctionSelector, zeroAddress, type Address, type Hex, type PublicClient, type WalletClient } from "viem";
 import { PROOF_STAGE_NOT_READY_MESSAGE, cloakStagePlan, proofStageReady, remainingWrites, writtenParts } from "@cloakely/sdk";
@@ -48,23 +41,15 @@ const READ = parseAbi([
   "function isSpent(bytes32) view returns (bool)",
   `function accountFor(${KEY} k) view returns (address)`,
 ]);
-/** CloakLauncher's calls this keeper sends. */
-const NOTE_LAUNCH = "(uint256 padId, bytes params, (address controller, address destination) box, bytes32 salt, (address buyTo, address gasTo, address tipTo, uint256 tip) payout)";
-const ESCROW_KEY = "(bytes32 nullifier, uint256 amount, bytes32 actionHash, bytes32 refundCommitment, uint256 refundAmount, address exitKey, uint256 deadline)";
-const LAUNCHER_ABI = parseAbi([
-  `function launchFromNote((bytes proof, bytes32 root, bytes32 nullifier, uint256 amount) s, ${NOTE_LAUNCH} x, (bytes proof, bytes32 commitment, uint256 amount) r, address exitKey, uint256 deadline, bytes sig)`,
-  `function exit(${ESCROW_KEY} k, address to, bytes signature)`,
-  "function vault() view returns (address)",
-]);
 const ERC20 = parseAbi(["function approve(address spender, uint256 amount) returns (bool)", "function transfer(address to, uint256 amount) returns (bool)"]);
 const APPROVE = toFunctionSelector("function approve(address,uint256)");
 const TRANSFER = toFunctionSelector("function transfer(address,uint256)");
 
-type Fn = "ownerCall" | "finish" | "exit" | "exitAfterTimeout" | "launch" | "launchRefund" | "launchExit";
-/** How many of each a seat (or a launch's note) gets in a day: plenty for real use (a trade is two or three calls), not a loop. */
-const PER_SEAT_DAY: Record<Fn, number> = { ownerCall: 60, finish: 8, exit: 4, exitAfterTimeout: 3, launch: 3, launchRefund: 2, launchExit: 2 };
+type Fn = "ownerCall" | "finish" | "exit" | "exitAfterTimeout";
+/** How many of each a seat gets in a day: plenty for real use (a trade is two or three calls), not a loop. */
+const PER_SEAT_DAY: Record<Fn, number> = { ownerCall: 60, finish: 8, exit: 4, exitAfterTimeout: 3 };
 /** Calls that carry proofs, so may be sent in parts. */
-const STAGED_OK = new Set<Fn>(["finish", "launch", "launchRefund"]);
+const STAGED_OK = new Set<Fn>(["finish"]);
 const DAY_MS = 86_400_000;
 /** Gloam's vault: Unshield(bytes32 indexed nullifier, address indexed asset, address indexed to, uint256 amount). */
 const UNSHIELD_TOPIC = "0x30b76ac0da56cfe7d189cac50fddb8605587482a710e09bbf79ef47e5ef8c300" as Hex;
@@ -78,8 +63,6 @@ const MAX_EXIT_TOKENS = 4;
 /** Gas one staged part costs at most (a 24 KB data contract), for the reservation. */
 const PART_GAS = 6_000_000n;
 const FORWARD_GAS = 15_000_000n;
-/** The most gas a launcher call may take (a note's spend and the launch itself). */
-const LAUNCH_GAS_CAP = 60_000_000n;
 
 export interface SeatApp {
   /** Shown in logs. */
@@ -101,8 +84,6 @@ export interface SeatRelayOptions {
   walletClient: WalletClient;
   /** The escrows seats live in (Cloak's current CloakGloamBids, and the old one while seats drain from it). */
   bids: Address[];
-  /** Our launchers, whose one-transaction launches this keeper sends (each must tip it). */
-  launchers?: Address[];
   apps: SeatApp[];
   /** All seat calls in one hour may cost at most this (default 1 HYPE). */
   hourlySpendWei?: bigint;
@@ -130,7 +111,6 @@ export function createSeatRelay(o: SeatRelayOptions) {
   const wallet = o.walletClient;
   const me = wallet.account!.address;
   const bids = new Set(o.bids.map(lc));
-  const launchers = new Set((o.launchers ?? []).map(lc));
   const apps = new Map(o.apps.map((a) => [lc(a.label), a]));
   const hourly = o.hourlySpendWei ?? 10n ** 18n;
   const senderPct = o.senderPct ?? 60n;
@@ -213,40 +193,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
 
   type Checked = { fn: Fn; account: Address; name: string; staged: boolean; cap: bigint; tip?: bigint };
 
-  /** A launcher call: a note launch that tips this keeper, its refund path, or an exit. */
-  async function checkLaunch(body: { to: Address; data: Hex }): Promise<Checked> {
-    let d;
-    try {
-      d = decodeFunctionData({ abi: LAUNCHER_ABI, data: body.data });
-    } catch {
-      throw fail(400, "not a launcher call this keeper serves");
-    }
-    const staged = !!cloakStagePlan(await pub.getChainId(), body.to, body.data);
-    if (d.functionName === "exit") {
-      if (staged) throw fail(413, "too large for this call");
-      return { fn: "launchExit", account: (d.args[0] as { nullifier: Hex }).nullifier.slice(0, 42) as Address, name: "Launch", staged, cap: gasCap };
-    }
-    if (d.functionName !== "launchFromNote") throw fail(400, "not a launcher call this keeper serves");
-    const [sp, x] = d.args as unknown as [{ nullifier: Hex }, { payout: { tipTo: Address; tip: bigint } }];
-    let vault = vaultOf.get(lc(body.to));
-    try {
-      if (!vault) {
-        vault = (await pub.readContract({ address: body.to, abi: LAUNCHER_ABI, functionName: "vault" })) as Address;
-        vaultOf.set(lc(body.to), vault);
-      }
-    } catch {
-      throw fail(400, "not a launcher this keeper can read");
-    }
-    const account = sp.nullifier.slice(0, 42) as Address;
-    const spent = (await pub.readContract({ address: vault, abi: READ, functionName: "isSpent", args: [sp.nullifier] }).catch(() => null)) as boolean | null;
-    if (spent === null) throw fail(503, "the vault can't be read right now, try again");
-    // the launch, or (its note already left the vault alone) the refund: both pay the tip, and must cover their cost
-    if (lc(x.payout.tipTo) !== lc(me)) throw fail(400, `a launch tips this keeper (${me}) for its gas`);
-    return { fn: spent ? "launchRefund" : "launch", account, name: "Launch", staged, cap: LAUNCH_GAS_CAP, tip: x.payout.tip };
-  }
-
   async function check(body: { to: Address; data: Hex }): Promise<Checked> {
-    if (launchers.has(lc(body.to))) return checkLaunch(body);
     let d;
     try {
       d = decodeFunctionData({ abi: SEAT_ABI, data: body.data });
@@ -313,7 +260,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
    */
   async function relay(body: { to: Address; data: Hex }, ctx: { sender?: string; dryRun?: boolean } = {}): Promise<Hex | null> {
     if (!body || typeof body.to !== "string" || typeof body.data !== "string" || !/^0x[0-9a-fA-F]*$/.test(body.data)) throw fail(400, "malformed request");
-    if (!bids.has(lc(body.to)) && !launchers.has(lc(body.to))) throw fail(400, "not an escrow this keeper serves");
+    if (!bids.has(lc(body.to))) throw fail(400, "not an escrow this keeper serves");
     const { fn, account, name, staged, cap, tip } = await check(body);
     if (staged && !STAGED_OK.has(fn)) throw fail(413, "too large for this call");
     const dayKey = `${fn}:${lc(account)}`;
@@ -445,7 +392,7 @@ export function createSeatRelay(o: SeatRelayOptions) {
   }
 
   const stats = () => ({ spentWei: spent, budgetWei: hourly, address: me, queued });
-  return Object.assign(relay, { stats, serves: (to: string) => bids.has(lc(to)) || launchers.has(lc(to)) });
+  return Object.assign(relay, { stats, serves: (to: string) => bids.has(lc(to)) });
 }
 
 /** For tests and tools: the ownerCall data a seat would send (as the apps build it), to check the rules directly. */

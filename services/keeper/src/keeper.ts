@@ -7,7 +7,7 @@
  *  - Cloak's relay code (cloak/gloam.mjs, MIT, byte for byte) for everything that isn't a seat: the vault's cash outs
  *    and private transfers, memos, receive-address shields. Set up with Cloak's mainnet contract list, so it serves
  *    exactly what Cloak's keeper serves, on our own gas.
- *  - Our seat rules (seats.ts) for calls on the escrow's seats (CloakGloamBids): Eloscape, Pantheon and trading seats,
+ *  - Our seat rules (seats.ts) for calls on the escrow's seats (CloakGloamBids): Eloscape and Pantheon seats,
  *    which Cloak's relay serves only for Cloak's own sales.
  */
 import type { Address, Hex, PublicClient, WalletClient } from "viem";
@@ -50,8 +50,6 @@ export interface KeeperOptions {
   /** The seat wallet keeps at least this (default 0.2 HYPE). */
   seatReserveWei?: bigint;
   apps: SeatApp[];
-  /** Our launchers (one-transaction launches, each tipping the keeper): sent from the seat wallet, under its rules. */
-  launchers?: Address[];
   /** Each part's hourly budget (default 1 HYPE each). */
   hourlySpendWei?: bigint;
   log?: (...a: unknown[]) => void;
@@ -62,7 +60,7 @@ export type Relay = (body: { to: Address; data: Hex }, ctx?: { sender?: string; 
 export function createKeeper(o: KeeperOptions) {
   const log = o.log ?? (() => {});
   if (o.relayWallet.account!.address.toLowerCase() === o.seatWallet.account!.address.toLowerCase()) throw new Error("the relay and seat wallets must be different keys (their nonces would collide)");
-  const seats = createSeatRelay({ publicClient: o.publicClient, walletClient: o.seatWallet, bids: SEAT_ESCROWS, launchers: o.launchers, apps: o.apps, hourlySpendWei: o.hourlySpendWei, reserveWei: o.seatReserveWei, log });
+  const seats = createSeatRelay({ publicClient: o.publicClient, walletClient: o.seatWallet, bids: SEAT_ESCROWS, apps: o.apps, hourlySpendWei: o.hourlySpendWei, reserveWei: o.seatReserveWei, log });
   const cloak = createGloamRelay({
     publicClient: o.publicClient,
     walletClient: o.relayWallet,

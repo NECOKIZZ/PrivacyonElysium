@@ -15,7 +15,9 @@ const check = (ok: boolean, what: string) => (console.log(`${ok ? "✓" : "✗"}
 const url = (p: string) => `http://127.0.0.1:${PORT}${p}`;
 const post = (headers: Record<string, string>, body = "{}") => fetch(url("/gloam/relay"), { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
 
-const srv = spawn("npx", ["tsx", "services/keeper/src/server.ts"], { env: { ...process.env, ...KEYS, PORT: String(PORT), KEEPER_PER_MIN: "10" }, stdio: ["ignore", "pipe", "pipe"] });
+const srv = spawn("npx", ["tsx", "services/keeper/src/server.ts"], { env: { ...process.env, ...KEYS, PORT: String(PORT), KEEPER_PER_MIN: "10" }, stdio: ["ignore", "pipe", "pipe"], detached: true });
+// npx starts the server as its own child: stopping only npx would leave the server holding the port, so stop the group
+const stop = () => { try { process.kill(-srv.pid!, "SIGTERM"); } catch {} };
 let out = "";
 srv.stdout.on("data", (d) => (out += d));
 srv.stderr.on("data", (d) => (out += d));
@@ -48,7 +50,7 @@ try {
   const big = await post({ "content-length": "2000000" }, "x".repeat(10)).catch(() => null);
   check(!big || big.status === 413 || big.status === 400 || big.status === 429, "an announced oversize body is refused before reading");
 } finally {
-  srv.kill();
+  stop();
 }
 console.log(failures ? `\n${failures} failed` : "\nall passed");
 process.exit(failures ? 1 : 0);

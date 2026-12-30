@@ -2,8 +2,7 @@
  * Move any token waiting at a receive address of the private account into Gloam's vault as new private notes, for
  * the tokens the SDK's collectReceived() doesn't list (USDC, KNTQ): a note of exactly the amount, proved here, signed
  * by the address's owner key, sent by the relay, and announced so any device finds it. Deposits are capped per deposit
- * and in total by the vault; what doesn't fit now waits at the address for the next sweep. Shared by launching (token
- * creator fees) and trading (token sale proceeds).
+ * and in total by the vault; what doesn't fit now waits at the address for the next sweep.
  *
  * Its notes are derived (notes.ts), like every note of the account: a device lost after a sweep lands but before its
  * memo goes out loses nothing, recoverNotes() finds the note from the chain.

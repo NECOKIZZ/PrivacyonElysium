@@ -7,7 +7,7 @@ What Privacy on Elysium plans to build next. Nothing here is live until its row 
 | Item | State |
 |---|---|
 | Eloscape: Private Play, Private Auto, Sealed Play, Split Play | Live on mainnet |
-| Montra: private launch and private trading (HYPE pairs) | Live on mainnet |
+| Montra and Ascend: private launching and trading | Moved to their own repository, [NECOKIZZ/cloak-launchpad](https://github.com/NECOKIZZ/cloak-launchpad) |
 | Pantheon: private perps through seats | Built and stress-tested on a mainnet fork (open, fill, cancel after 30 s, close, every dollar back, recovery). Pending one live $10 round trip before announcing |
 | Activity: private volume across all apps in USD, privacy health, relay status | Live |
 | HyperFlow HI: pay for AI credits from the private balance through an AI identity (Phase 0, no new contracts) | Built and tested on a mainnet fork against HyperFlow's real contract ([HYPERFLOW.md](HYPERFLOW.md)). Pending one live $5 round trip |

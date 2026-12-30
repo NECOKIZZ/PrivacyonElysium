@@ -17,8 +17,8 @@ const ago = (s?: number | null) => {
   const d = Date.now() / 1000 - s;
   return d < 90 ? "just now" : d < 5400 ? `${Math.round(d / 60)} min ago` : d < 172_800 ? `${Math.round(d / 3600)} h ago` : `${Math.round(d / 86_400)} days ago`;
 };
-const LOGO: Record<FeedItem["platform"], string> = { eloscape: "/projects/eloscape/logo.svg", montra: "/projects/montra/logo.png", pantheon: "/projects/pantheon/logo.svg" };
-const NAME: Record<FeedItem["platform"], string> = { eloscape: "Eloscape", montra: "Montra", pantheon: "Pantheon" };
+const LOGO: Record<FeedItem["platform"], string> = { eloscape: "/projects/eloscape/logo.svg", pantheon: "/projects/pantheon/logo.svg" };
+const NAME: Record<FeedItem["platform"], string> = { eloscape: "Eloscape", pantheon: "Pantheon" };
 
 function load(): Snapshot | null {
   try {
@@ -105,7 +105,7 @@ export function ActivityPage() {
         <div className="eyebrow">Activity</div>
         <h1 style={{ fontSize: "clamp(30px, 5vw, 46px)" }}>What's going through private mode.</h1>
         <p className="lede">
-          Counted straight from the chain: every private seat is a contract Cloak's escrow deploys, so their plays, launches, trades and positions can
+          Counted straight from the chain: every private seat is a contract Cloak's escrow deploys, so their plays and positions can
           be counted on each project without saying whose they are. Platform totals come from the projects' own contracts and APIs.
         </p>
         <p className="muted small">
@@ -121,13 +121,13 @@ export function ActivityPage() {
             <div className="muted small">Traded privately, all apps</div>
             <div className="act-big">{s.hypeUsd ? usd(s.totals.privateUsd) : "—"}</div>
             <div className="muted small">
-              {n(s.totals.actions, 0)} private actions · Eloscape {usd(s.totals.eloscapeUsd)} · Montra {usd(s.totals.montraUsd)} · Pantheon {usd(s.totals.pantheonUsd)}
+              {n(s.totals.actions, 0)} private actions · Eloscape {usd(s.totals.eloscapeUsd)} · Pantheon {usd(s.totals.pantheonUsd)}
               {s.hypeUsd ? ` · HYPE at $${n(s.hypeUsd, 2)}` : ""}
             </div>
           </div>
 
           <div className="act-grid act-top">
-            <Stat k="Private seats used" v={n(s.seats.total, 0)} sub={`Eloscape ${s.seats.eloscape} · Montra ${s.seats.montra} · Pantheon ${s.seats.pantheon}`} testid="seats" />
+            <Stat k="Private seats used" v={n(s.seats.total, 0)} sub={`Eloscape ${s.seats.eloscape} · Pantheon ${s.seats.pantheon}`} testid="seats" />
             <Stat k="Payouts from the private vault" v={n(s.vault.payouts, 0)} sub={`${s.vault.payouts24h} in the last 24h`} />
             <Stat k="Private balance pool (Gloam's vault)" v={`${n(s.vault.hype, 2)} HYPE`} sub={`${usd(s.vault.usdc)} USDC`} />
             <Stat k="Last private payout" v={ago(s.relay.lastTx)} sub={s.relay.up ? "Relay answering" : "Relay status unknown from here"} />
@@ -140,14 +140,6 @@ export function ActivityPage() {
                 <Stat k="Staked privately" v={hype(s.eloscape.private.hype)} sub={share(s.eloscape.private.hype24h, s.eloscape.all24h.hype)} />
                 <Stat k="All plays, last 24h" v={n(s.eloscape.all24h.plays, 0)} />
                 <Stat k="All staked, last 24h" v={hype(s.eloscape.all24h.hype)} />
-              </div>
-            </Card>
-            <Card id="montra" title="Montra" href="/montra">
-              <div className="act-grid two">
-                <Stat k="Private launches" v={n(s.montra.private.launches, 0)} />
-                <Stat k="Private trades" v={n(s.montra.private.buys + s.montra.private.sells, 0)} sub={`${plural(s.montra.private.buys, "buy", "buys")} · ${plural(s.montra.private.sells, "sale", "sales")} · ${hype(s.montra.private.hypeTraded)}`} />
-                <Stat k="Montra volume, last 24h" v={s.montra.all ? usd(s.montra.all.volume24hUsd) : "—"} sub={s.montra.all ? `${n(s.montra.all.swaps24h, 0)} swaps` : undefined} />
-                <Stat k="Launched on Montra, last 24h" v={s.montra.all ? n(s.montra.all.launched24h, 0) : "—"} />
               </div>
             </Card>
             <Card id="pantheon" title="Pantheon" href="/pantheon">

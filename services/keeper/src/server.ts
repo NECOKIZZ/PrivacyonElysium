@@ -2,7 +2,7 @@
  * The keeper as a web service: POST /gloam/relay {to, data} → {txHash}, the protocol of Cloak's keeper, so the apps'
  * gloamRelaySubmitter(KEEPER_URL) works unchanged. GET /health shows its wallets and what it spent this hour.
  *
- *   KEEPER_RELAY_KEY=0x… KEEPER_SEAT_KEY=0x… TRADE_ROUTERS=0x…,0x… LAUNCHERS=0x… npm start -w services/keeper
+ *   KEEPER_RELAY_KEY=0x… KEEPER_SEAT_KEY=0x… npm start -w services/keeper
  *
  * Keys come from the environment only (the host's secret store), never from a file in the repo. Each wallet needs a
  * little HYPE for gas; the seat calls are mostly repaid by the seats' tips.
@@ -15,7 +15,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createPublicClient, createWalletClient, http, isHex, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { elysium } from "@cloakely/sdk";
-import { DEPLOYMENTS } from "@privacy-for-elysium/eloscape";
 import { createKeeper } from "./keeper.js";
 import { defaultApps } from "./apps.js";
 
@@ -41,16 +40,12 @@ const MAX_BODY = 1_500_000; // a two-note post-quantum call is about 600 KB of h
 const transport = http(RPC, { fetchOptions: { headers: { "User-Agent": "curl/8.5.0" } }, timeout: 120_000 });
 const pub = createPublicClient({ chain: elysium, transport }) as PublicClient;
 const wallet = (k: Hex) => createWalletClient({ chain: elysium, account: privateKeyToAccount(k), transport });
-// our routers (DEPLOYMENTS), plus any given here (comma separated) before the list is updated
-const launchers = [...DEPLOYMENTS.launchers.map((l) => l.address), ...(process.env.LAUNCHERS ?? "").split(",").map((x) => x.trim()).filter(Boolean)] as Address[];
-const tradeRouters = [...DEPLOYMENTS.tradeRouters, ...(process.env.TRADE_ROUTERS ?? process.env.TRADE_ROUTER ?? "").split(",").map((x) => x.trim()).filter(Boolean)] as Address[];
 
 const keeper = createKeeper({
   publicClient: pub,
   relayWallet: wallet(key("KEEPER_RELAY_KEY")),
   seatWallet: wallet(key("KEEPER_SEAT_KEY")),
-  apps: defaultApps(pub, tradeRouters),
-  launchers,
+  apps: defaultApps(pub),
   log: (...a) => console.log(new Date().toISOString(), ...a.map((x) => (x instanceof Error ? x.message.split("\n")[0] : x))),
 });
 
@@ -99,10 +94,9 @@ const json = (res: ServerResponse, status: number, body: unknown) => {
 async function handle(req: IncomingMessage, res: ServerResponse) {
   cors(req, res);
   if (req.method === "OPTIONS") return res.writeHead(204).end();
-  // tipTo: where trades tip this keeper (its seat wallet, public on chain anyway): the apps read it here
   if (req.method === "GET" && req.url === "/health") {
     const st = keeper.stats();
-    return json(res, 200, HEALTH_DETAIL ? { ok: true, chainId: elysium.id, tipTo: st.seats.address, ...st } : { ok: true, tipTo: st.seats.address });
+    return json(res, 200, HEALTH_DETAIL ? { ok: true, chainId: elysium.id, ...st } : { ok: true });
   }
   if (req.method !== "POST" || req.url !== "/gloam/relay") return json(res, 404, { error: "not found" });
   // a browser on another site gets no preflight-free way in: JSON only, from our sites only
@@ -152,4 +146,4 @@ const server = createServer((req, res) => {
 server.headersTimeout = 10_000;
 server.requestTimeout = 30_000; // the body must arrive in time; a send then takes what it takes
 server.timeout = 0;
-server.listen(PORT, () => console.log(`keeper on :${PORT}${tradeRouters.length ? `, trade routers ${tradeRouters.join(", ")}` : ""}${launchers.length ? `, launchers ${launchers.join(", ")}` : ""}`));
+server.listen(PORT, () => console.log(`keeper on :${PORT}`));

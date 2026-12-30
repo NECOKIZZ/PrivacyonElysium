@@ -14,9 +14,11 @@ contracts that are already live on Elysium mainnet. **This repo deploys no contr
 | Project | What's private | Page | Integration |
 |---|---|---|---|
 | [Eloscape](https://eloscape.com) | Who mines, which block (until 6 s before close), how much | `apps/web/src/projects/eloscape` | `projects/eloscape` |
-| [Montra](https://montramarkets.xyz) | Who launches a token, who holds one | `apps/web/src/projects/montra` | `projects/montra` |
 | [Pantheon](https://pantheonperps.com) | Who trades each perps position; that positions belong together ([docs/PANTHEON.md](docs/PANTHEON.md)) | `apps/web/src/projects/pantheon` | `projects/pantheon` |
 | [HyperFlow HI](https://hi.hyperflow.fun) | Which wallet pays for AI credits, and who owns the account; not the prompts ([docs/HYPERFLOW.md](docs/HYPERFLOW.md)) | `apps/web/src/projects/hyperflow` | `projects/hyperflow` |
+
+Private launching and trading on Elysium's launchpads (Montra, Ascend) moved to their own repository:
+[NECOKIZZ/cloak-launchpad](https://github.com/NECOKIZZ/cloak-launchpad).
 
 What's next, including the Cloak Wallet (private identities for any dApp): [docs/ROADMAP.md](docs/ROADMAP.md).
 
